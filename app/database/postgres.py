@@ -196,12 +196,41 @@ async def init_db() -> None:
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_agent_logs_area ON agent_logs (area)"))
         await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_agent_logs_regional ON agent_logs (regional)"))
 
-        # Course catalog fuzzy matching (pg_trgm)
+        # Course catalog & admin search fuzzy matching (pg_trgm)
         try:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm;"))
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS idx_course_catalog_fullname_trgm "
                      "ON course_catalog USING gin (fullname gin_trgm_ops);")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_user_kpi_data_fullname_trgm "
+                     "ON user_kpi_data USING gin (full_name gin_trgm_ops);")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_user_kpi_data_username_trgm "
+                     "ON user_kpi_data USING gin (username gin_trgm_ops);")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_user_kpi_history_fullname_trgm "
+                     "ON user_kpi_history USING gin (full_name gin_trgm_ops);")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_agent_logs_query_trgm "
+                     "ON agent_logs USING gin (query gin_trgm_ops);")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_agent_logs_fullname_trgm "
+                     "ON agent_logs USING gin (full_name gin_trgm_ops);")
+            )
+        except Exception:
+            pass
+
+        # Composite index for session thread lookups & active-user session grouping
+        try:
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_agent_logs_conv_created "
+                     "ON agent_logs (conversation_id, created_at DESC, id DESC);")
             )
         except Exception:
             pass

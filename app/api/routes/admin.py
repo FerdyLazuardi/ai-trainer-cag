@@ -176,6 +176,38 @@ async def _backfill_agent_logs(updates: list[dict[str, Any]]) -> None:
 
 _WIB_TZ = timezone(timedelta(hours=7))
 _ADMIN_LOGS_CACHE_TTL_SECONDS = 45
+_ADMIN_SESSIONS_CACHE_TTL_SECONDS = 60
+_ADMIN_ANALYTICS_CACHE_TTL_SECONDS = 300
+_SPREADSHEET_MEM_CACHE_TTL_SECONDS = 300.0
+
+_branch_geo_cache: dict[str, Any] = {"expires_at": 0.0, "data": {}}
+_adoption_meta_cache: dict[str, Any] = {"expires_at": 0.0, "data": {}}
+_kpi_role_counts_cache: dict[str, Any] = {"expires_at": 0.0, "data": {}}
+_admin_spreadsheet_ver_state: dict[str, Any] = {"version": None, "next_check_at": 0.0}
+
+
+def _clear_admin_spreadsheet_caches() -> None:
+    _branch_geo_cache.update({"expires_at": 0.0, "data": {}})
+    _adoption_meta_cache.update({"expires_at": 0.0, "data": {}})
+    _kpi_role_counts_cache.update({"expires_at": 0.0, "data": {}})
+    _history_periods_cache["expires_at"] = 0.0
+
+
+async def _sync_admin_spreadsheet_cache_version() -> None:
+    """Invalidate in-memory admin spreadsheet caches if worker synced new data."""
+    now = time.monotonic()
+    if now < _admin_spreadsheet_ver_state["next_check_at"]:
+        return
+    _admin_spreadsheet_ver_state["next_check_at"] = now + 30.0
+    try:
+        from app.database.redis_client import get_redis_client
+        ver = await asyncio.wait_for(get_redis_client().get("cag:spreadsheet:version"), timeout=1.0)
+        if ver and _admin_spreadsheet_ver_state["version"] is not None and ver != _admin_spreadsheet_ver_state["version"]:
+            _clear_admin_spreadsheet_caches()
+        if ver:
+            _admin_spreadsheet_ver_state["version"] = ver
+    except Exception:
+        pass
 
 
 def _parse_date_bound(raw: str | None, *, is_end: bool) -> tuple[datetime | None, bool]:
@@ -223,11 +255,18 @@ async def _set_cached_logs_response(cache_key: str, payload: Dict[str, Any]) -> 
     try:
         from app.database.redis_client import get_redis_client
 
+        if cache_key.startswith(("cag:admin:kpi_impact:", "cag:admin:classification:")):
+            ttl = _ADMIN_ANALYTICS_CACHE_TTL_SECONDS
+        elif cache_key.startswith("cag:admin:sessions:"):
+            ttl = _ADMIN_SESSIONS_CACHE_TTL_SECONDS
+        else:
+            ttl = _ADMIN_LOGS_CACHE_TTL_SECONDS
+
         await asyncio.wait_for(
             get_redis_client().set(
                 cache_key,
                 json.dumps(payload, default=str),
-                ex=_ADMIN_LOGS_CACHE_TTL_SECONDS,
+                ex=ttl,
             ),
             timeout=1.5,
         )
@@ -720,53 +759,65 @@ async def get_dashboard_logs(
 
     adoption_meta: dict[str, Any] = {}
     if not decoded:
-        try:
-            async with engine.connect() as conn:
-                pt_hc_res = await conn.execute(
-                    text("""
-                        SELECT point_norm, COUNT(*)
-                        FROM user_kpi_data
-                        WHERE point_norm IS NOT NULL AND point_norm != '' AND LOWER(point_norm) NOT IN ('na', 'n/a')
-                        GROUP BY point_norm
-                    """)
-                )
-                role_hc_res = await conn.execute(
-                    text("""
-                        SELECT COALESCE(role, 'UNKNOWN'), COUNT(*)
-                        FROM user_kpi_data
-                        GROUP BY role
-                    """)
-                )
-                roster_res = await conn.execute(
-                    text("""
-                        SELECT
-                            UPPER(TRIM(COALESCE(data->>'pulau', data->>'Pulau', ''))) AS pulau,
-                            UPPER(TRIM(COALESCE(data->>'regional', data->>'Regional', ''))) AS regional,
-                            UPPER(TRIM(COALESCE(data->>'area', data->>'Area', ''))) AS area,
-                            UPPER(TRIM(COALESCE(data->>'point', data->>'Point', ''))) AS point,
-                            COALESCE(role, 'UNKNOWN') AS role,
-                            COUNT(*) AS cnt
-                        FROM user_kpi_data
-                        GROUP BY 1, 2, 3, 4, 5
-                    """)
-                )
-                roster_groups = []
-                for rr in roster_res.fetchall():
-                    roster_groups.append([
-                        _clean_na(rr[0]),
-                        _clean_na(rr[1]),
-                        _clean_na(rr[2]),
-                        _clean_na(rr[3]),
-                        _clean_na(rr[4]) or "UNKNOWN",
-                        int(rr[5] or 0),
-                    ])
-                adoption_meta = {
-                    "headcount_by_point": {str(r[0]): int(r[1]) for r in pt_hc_res.fetchall() if r[0]},
-                    "headcount_by_role": {str(r[0]): int(r[1]) for r in role_hc_res.fetchall() if r[0]},
-                    "roster_groups": roster_groups,
-                }
-        except Exception:
-            pass
+        await _sync_admin_spreadsheet_cache_version()
+        now_adopt = time.monotonic()
+        if (
+            not bypass_cache
+            and _adoption_meta_cache["data"]
+            and now_adopt < _adoption_meta_cache["expires_at"]
+        ):
+            adoption_meta = _adoption_meta_cache["data"]
+        else:
+            try:
+                async with engine.connect() as conn:
+                    pt_hc_res = await conn.execute(
+                        text("""
+                            SELECT point_norm, COUNT(*)
+                            FROM user_kpi_data
+                            WHERE point_norm IS NOT NULL AND point_norm != '' AND LOWER(point_norm) NOT IN ('na', 'n/a')
+                            GROUP BY point_norm
+                        """)
+                    )
+                    role_hc_res = await conn.execute(
+                        text("""
+                            SELECT COALESCE(role, 'UNKNOWN'), COUNT(*)
+                            FROM user_kpi_data
+                            GROUP BY role
+                        """)
+                    )
+                    roster_res = await conn.execute(
+                        text("""
+                            SELECT
+                                UPPER(TRIM(COALESCE(data->>'pulau', data->>'Pulau', ''))) AS pulau,
+                                UPPER(TRIM(COALESCE(data->>'regional', data->>'Regional', ''))) AS regional,
+                                UPPER(TRIM(COALESCE(data->>'area', data->>'Area', ''))) AS area,
+                                UPPER(TRIM(COALESCE(data->>'point', data->>'Point', ''))) AS point,
+                                COALESCE(role, 'UNKNOWN') AS role,
+                                COUNT(*) AS cnt
+                            FROM user_kpi_data
+                            GROUP BY 1, 2, 3, 4, 5
+                        """)
+                    )
+                    roster_groups = []
+                    for rr in roster_res.fetchall():
+                        roster_groups.append([
+                            _clean_na(rr[0]),
+                            _clean_na(rr[1]),
+                            _clean_na(rr[2]),
+                            _clean_na(rr[3]),
+                            _clean_na(rr[4]) or "UNKNOWN",
+                            int(rr[5] or 0),
+                        ])
+                    adoption_meta = {
+                        "headcount_by_point": {str(r[0]): int(r[1]) for r in pt_hc_res.fetchall() if r[0]},
+                        "headcount_by_role": {str(r[0]): int(r[1]) for r in role_hc_res.fetchall() if r[0]},
+                        "roster_groups": roster_groups,
+                    }
+                    if adoption_meta["headcount_by_role"] or adoption_meta["roster_groups"]:
+                        _adoption_meta_cache["data"] = adoption_meta
+                        _adoption_meta_cache["expires_at"] = now_adopt + _SPREADSHEET_MEM_CACHE_TTL_SECONDS
+            except Exception:
+                pass
 
     response_payload = {
         "kpis": {
@@ -803,6 +854,11 @@ async def get_dashboard_logs(
 
 
 async def _load_branch_geo_lookup() -> dict[str, dict[str, str]]:
+    await _sync_admin_spreadsheet_cache_version()
+    now = time.monotonic()
+    if _branch_geo_cache["data"] and now < _branch_geo_cache["expires_at"]:
+        return _branch_geo_cache["data"]
+
     lookup: dict[str, dict[str, str]] = {}
     try:
         res = await _run_one("SELECT point, point_norm, data FROM branch_data")
@@ -816,6 +872,9 @@ async def _load_branch_geo_lookup() -> dict[str, dict[str, str]]:
                     "regional": geo["regional"],
                     "pulau": geo["pulau"],
                 }
+        if lookup:
+            _branch_geo_cache["data"] = lookup
+            _branch_geo_cache["expires_at"] = now + _SPREADSHEET_MEM_CACHE_TTL_SECONDS
     except Exception:
         pass
     return lookup
@@ -1036,43 +1095,21 @@ async def get_session_turns(
     }
 
 
-async def _compute_classification_data(
+def _aggregate_classification_rows(
+    rows: list[Any],
+    branch_lookup: dict[str, dict[str, str]],
     *,
-    date_from: str | None,
-    date_to: str | None,
-    account_type: str,
-    pulau: str | None,
-    regional: str | None,
-    area: str | None,
-    point: str | None,
-    position: str | None,
-    search: str | None,
-    max_verbatims_per_cat: int = 200,
+    norm_from: str | None,
+    norm_to: str | None,
+    norm_acc: str,
+    f_pulau: str | None,
+    f_regional: str | None,
+    f_area: str | None,
+    f_point: str | None,
+    f_position: str | None,
+    f_search: str,
+    max_verbatims_per_cat: int,
 ) -> Dict[str, Any]:
-    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
-    norm_acc, acc_where = _account_type_clause(account_type)
-
-    f_pulau = pulau.strip() if isinstance(pulau, str) and pulau.strip() and pulau.strip() != "ALL" else None
-    f_regional = regional.strip() if isinstance(regional, str) and regional.strip() and regional.strip() != "ALL" else None
-    f_area = area.strip() if isinstance(area, str) and area.strip() and area.strip() != "ALL" else None
-    f_point = point.strip() if isinstance(point, str) and point.strip() and point.strip() != "ALL" else None
-    f_position = position.strip() if isinstance(position, str) and position.strip() and position.strip() != "ALL" else None
-    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
-
-    rows_res, branch_lookup = await asyncio.gather(
-        _run_one(
-            f"""
-            SELECT conversation_id, query, username, full_name, position, point, area, regional, pulau
-            FROM agent_logs
-            WHERE {_CHAT_WHERE}
-              {date_where}
-              {acc_where}
-            """,
-            date_params or None,
-        ),
-        _load_branch_geo_lookup(),
-    )
-
     pulau_set: set[str] = set()
     regional_set: set[str] = set()
     area_set: set[str] = set()
@@ -1098,7 +1135,7 @@ async def _compute_classification_data(
     role_totals: dict[str, int] = {}
     total = 0
 
-    for r in rows_res.fetchall():
+    for r in rows:
         sid = str(r[0] or "Unknown")
         raw_query = str(r[1] or "").strip()
         geo = _resolve_row_user_geo(sid, r[2], r[3], r[4], r[5], r[6], r[7], r[8], branch_lookup)
@@ -1239,6 +1276,61 @@ async def _compute_classification_data(
         "islands": sorted_islands,
         "top_points": sorted_points,
     }
+
+
+async def _compute_classification_data(
+    *,
+    date_from: str | None,
+    date_to: str | None,
+    account_type: str,
+    pulau: str | None,
+    regional: str | None,
+    area: str | None,
+    point: str | None,
+    position: str | None,
+    search: str | None,
+    max_verbatims_per_cat: int = 200,
+) -> Dict[str, Any]:
+    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
+    norm_acc, acc_where = _account_type_clause(account_type)
+
+    f_pulau = pulau.strip() if isinstance(pulau, str) and pulau.strip() and pulau.strip() != "ALL" else None
+    f_regional = regional.strip() if isinstance(regional, str) and regional.strip() and regional.strip() != "ALL" else None
+    f_area = area.strip() if isinstance(area, str) and area.strip() and area.strip() != "ALL" else None
+    f_point = point.strip() if isinstance(point, str) and point.strip() and point.strip() != "ALL" else None
+    f_position = position.strip() if isinstance(position, str) and position.strip() and position.strip() != "ALL" else None
+    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
+
+    rows_res, branch_lookup = await asyncio.gather(
+        _run_one(
+            f"""
+            SELECT conversation_id, query, username, full_name, position, point, area, regional, pulau
+            FROM agent_logs
+            WHERE {_CHAT_WHERE}
+              {date_where}
+              {acc_where}
+            """,
+            date_params or None,
+        ),
+        _load_branch_geo_lookup(),
+    )
+
+    raw_rows = rows_res.fetchall()
+    return await asyncio.to_thread(
+        _aggregate_classification_rows,
+        raw_rows,
+        branch_lookup,
+        norm_from=norm_from,
+        norm_to=norm_to,
+        norm_acc=norm_acc,
+        f_pulau=f_pulau,
+        f_regional=f_regional,
+        f_area=f_area,
+        f_point=f_point,
+        f_position=f_position,
+        f_search=f_search,
+        max_verbatims_per_cat=max_verbatims_per_cat,
+    )
 
 
 @router.get("/logs/classification", summary="Get server-aggregated topic & geo classification")
@@ -1630,29 +1722,28 @@ def _extract_kpi_status(data: dict | None) -> str:
     return ""
 
 
-async def _compute_kpi_impact_data(
+def _aggregate_kpi_impact_rows(
+    users_rows: list[Any],
+    hist_rows: list[Any],
+    log_rows: list[Any],
+    branch_lookup: dict[str, dict[str, str]],
     *,
-    month: str | None,
+    selected_month: str,
+    current_ym: str,
     role: str | None,
     topic: str | None,
     search: str | None,
-    page: int = 1,
-    limit: int = 25,
-    include_all_employees: bool = False,
+    page: int,
+    limit: int,
+    include_all_employees: bool,
 ) -> Dict[str, Any]:
-    users_res, hist_res, branch_lookup = await asyncio.gather(
-        _run_one("SELECT username, full_name, role, point_norm, periode, data FROM user_kpi_data"),
-        _run_one("SELECT username, full_name, periode, timeframe, role, point_norm, data FROM user_kpi_history"),
-        _load_branch_geo_lookup(),
-    )
-
     # 1. Build KPI roster from Spreadsheet KPI (user_kpi_data) + monthly history (user_kpi_history)
     kpi_roster: dict[str, dict[str, Any]] = {}
     name_to_usernames: dict[str, list[str]] = {}
     known_fo_roles: set[str] = set()
     available_months_set: set[str] = set()
 
-    for r in users_res.fetchall():
+    for r in users_rows:
         uname = str(r[0] or "").strip()
         if not uname:
             continue
@@ -1692,7 +1783,7 @@ async def _compute_kpi_impact_data(
         if norm_name:
             name_to_usernames.setdefault(norm_name, []).append(ukey)
 
-    for r in hist_res.fetchall():
+    for r in hist_rows:
         uname = str(r[0] or "").strip()
         if not uname:
             continue
@@ -1753,48 +1844,14 @@ async def _compute_kpi_impact_data(
                     emp["month_labels_scores"][_KPI_MONTHS[m_idx]] = val
                 available_months_set.add(h_periode)
 
-    # Always include current actual calendar month (WIB) at top of month options
-    current_ym = datetime.now(_WIB_TZ).strftime("%Y-%m")
     available_months_set.add(current_ym)
     available_months = sorted(available_months_set, reverse=True)
-
-    req_month = month.strip() if isinstance(month, str) and month.strip() else ""
-    if not req_month or req_month.upper() in ("ALL", "LATEST", "CURRENT"):
-        selected_month = "ALL"
-    else:
-        selected_month = req_month
-
-    usage_date_sql = ""
-    usage_params: dict[str, Any] = {}
-    if selected_month != "ALL":
-        bounds = _month_bounds_wib(selected_month)
-        if bounds is None:
-            raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM or ALL.")
-        usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
-        usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
-
-    # 2. Fetch real-user chat rows for selected period & keep Field Office users only
-    logs_res = await _run_one(
-        f"""
-        SELECT
-            COALESCE(NULLIF(TRIM(conversation_id), ''), 'Unknown') AS sid,
-            COALESCE(query, '') AS query,
-            DATE(created_at AT TIME ZONE 'Asia/Jakarta') AS chat_day,
-            username, full_name, position, point, area, regional, pulau
-        FROM agent_logs
-        WHERE {_CHAT_WHERE}
-          AND ({_REAL_USER_EXPR})
-          {usage_date_sql}
-        ORDER BY created_at DESC, id DESC
-        """,
-        usage_params or None,
-    )
 
     unique_name_lookup = {k: v[0] for k, v in name_to_usernames.items() if len(set(v)) == 1}
     active_users_map: dict[str, dict[str, Any]] = {}
     matched_roster_keys: set[str] = set()
 
-    for r in logs_res.fetchall():
+    for r in log_rows:
         sid = str(r[0] or "Unknown")
         raw_query = str(r[1] or "").strip()
         chat_day = str(r[2] or "")
@@ -1855,7 +1912,6 @@ async def _compute_kpi_impact_data(
             elif fname_l and fname_l in unique_name_lookup:
                 entry["roster_key"] = unique_name_lookup[fname_l]
 
-    # 3. Resolve actual KPI score (NOT YTD Avg!) & full monthly sparkline scores
     latest_history_month = next((m for m in available_months if m != current_ym), current_ym)
 
     def _resolve_actual_kpi(emp: dict[str, Any] | None) -> tuple[float | None, str, dict[str, float]]:
@@ -1865,7 +1921,6 @@ async def _compute_kpi_impact_data(
         spark_scores: dict[str, float] = dict(emp.get("month_labels_scores") or {})
 
         if selected_month == "ALL":
-            # Actual current KPI from Spreadsheet KPI (fallback to latest recorded month — NEVER YTD avg)
             score = emp["current_kpi"]
             if score is None and m_scores:
                 score = sorted(m_scores.items())[-1][1]
@@ -1880,7 +1935,6 @@ async def _compute_kpi_impact_data(
 
         return (round(score, 2) if score is not None else None), emp.get("kpi_status", ""), spark_scores
 
-    # 4. Keep ONLY Field Office users (matched in KPI roster OR FO role / _fo_ session even if turnover)
     f_role = role.strip() if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL" else None
     f_topic = topic.strip() if isinstance(topic, str) and topic.strip() and topic.strip().upper() != "ALL" else None
     f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
@@ -1893,7 +1947,6 @@ async def _compute_kpi_impact_data(
         rkey = entry["roster_key"]
         emp = kpi_roster.get(rkey) if rkey else None
 
-        # Determine canonical FO role; exclude HO / Admin / non-FO staff
         if emp is not None:
             fo_role = _normalize_fo_role(emp["role"], entry["session_id"], known_fo_roles)
         else:
@@ -1944,7 +1997,6 @@ async def _compute_kpi_impact_data(
             "scores": spark_scores,
         })
 
-    # Apply filters
     filtered_rows = all_user_rows
     if f_role:
         filtered_rows = [r for r in filtered_rows if r["role"] == f_role]
@@ -1973,7 +2025,6 @@ async def _compute_kpi_impact_data(
         reverse=True,
     )
 
-    # Non-User FO avg KPI & Achieve/Exceed reference (from active user_kpi_data FO employees only)
     non_user_kpis: list[float] = []
     non_user_achieved = 0
     non_user_status_total = 0
@@ -2066,6 +2117,75 @@ async def _compute_kpi_impact_data(
             "topics": sorted(topic_set),
         },
     }
+
+
+async def _compute_kpi_impact_data(
+    *,
+    month: str | None,
+    role: str | None,
+    topic: str | None,
+    search: str | None,
+    page: int = 1,
+    limit: int = 25,
+    include_all_employees: bool = False,
+) -> Dict[str, Any]:
+    current_ym = datetime.now(_WIB_TZ).strftime("%Y-%m")
+    req_month = month.strip() if isinstance(month, str) and month.strip() else ""
+    if not req_month or req_month.upper() in ("ALL", "LATEST", "CURRENT"):
+        selected_month = "ALL"
+    else:
+        selected_month = req_month
+
+    usage_date_sql = ""
+    usage_params: dict[str, Any] = {}
+    if selected_month != "ALL":
+        bounds = _month_bounds_wib(selected_month)
+        if bounds is None:
+            raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM or ALL.")
+        usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
+        usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
+
+    # Fetch all 4 inputs concurrently (branch_lookup hits 5-min in-memory cache on warm path)
+    users_res, hist_res, logs_res, branch_lookup = await asyncio.gather(
+        _run_one("SELECT username, full_name, role, point_norm, periode, data FROM user_kpi_data"),
+        _run_one("SELECT username, full_name, periode, timeframe, role, point_norm, data FROM user_kpi_history"),
+        _run_one(
+            f"""
+            SELECT
+                COALESCE(NULLIF(TRIM(conversation_id), ''), 'Unknown') AS sid,
+                COALESCE(query, '') AS query,
+                DATE(created_at AT TIME ZONE 'Asia/Jakarta') AS chat_day,
+                username, full_name, position, point, area, regional, pulau
+            FROM agent_logs
+            WHERE {_CHAT_WHERE}
+              AND ({_REAL_USER_EXPR})
+              {usage_date_sql}
+            ORDER BY created_at DESC, id DESC
+            """,
+            usage_params or None,
+        ),
+        _load_branch_geo_lookup(),
+    )
+
+    users_rows = users_res.fetchall()
+    hist_rows = hist_res.fetchall()
+    log_rows = logs_res.fetchall()
+
+    return await asyncio.to_thread(
+        _aggregate_kpi_impact_rows,
+        users_rows,
+        hist_rows,
+        log_rows,
+        branch_lookup,
+        selected_month=selected_month,
+        current_ym=current_ym,
+        role=role,
+        topic=topic,
+        search=search,
+        page=page,
+        limit=limit,
+        include_all_employees=include_all_employees,
+    )
 
 
 @router.get("/logs/kpi-impact", summary="List active Field Office AI Trainer users with question counts, top topic, actual KPI, and trend")
@@ -2448,6 +2568,23 @@ async def get_history_summary(
 
 
 
+@router.get("/spreadsheet/summary", summary="Get lightweight user & branch record counts from PostgreSQL")
+async def get_spreadsheet_summary(
+    _=Depends(verify_api_key),
+) -> Dict[str, Any]:
+    users_res, branches_res = await asyncio.gather(
+        _run_one("SELECT COUNT(*) FROM user_kpi_data"),
+        _run_one("SELECT COUNT(*) FROM branch_data"),
+    )
+    users_total = int(users_res.scalar() or 0)
+    branches_total = int(branches_res.scalar() or 0)
+    return {
+        "total": users_total,
+        "users_total": users_total,
+        "branches_total": branches_total,
+    }
+
+
 @router.get("/spreadsheet/users", summary="Get spreadsheet user KPI records from PostgreSQL")
 async def get_spreadsheet_users(
     page: int = Query(1, ge=1),
@@ -2456,6 +2593,7 @@ async def get_spreadsheet_users(
     role: str | None = Query(None),
     _=Depends(verify_api_key),
 ) -> Dict[str, Any]:
+    await _sync_admin_spreadsheet_cache_version()
     offset = (page - 1) * limit
     params: dict = {"limit": limit, "offset": offset}
     where_clauses = []
@@ -2480,6 +2618,13 @@ async def get_spreadsheet_users(
         LIMIT :limit OFFSET :offset
     """
 
+    now_roles = time.monotonic()
+    cached_role_counts = (
+        _kpi_role_counts_cache["data"]
+        if (_kpi_role_counts_cache["data"] and now_roles < _kpi_role_counts_cache["expires_at"])
+        else None
+    )
+
     async with engine.connect() as conn:
         total_res = await conn.execute(text(count_sql), params)
         total = total_res.scalar() or 0
@@ -2487,8 +2632,16 @@ async def get_spreadsheet_users(
         rows_res = await conn.execute(text(data_sql), params)
         rows = rows_res.mappings().all()
 
-        roles_res = await conn.execute(text("SELECT COALESCE(role, 'UNKNOWN'), COUNT(*) FROM user_kpi_data GROUP BY role ORDER BY COUNT(*) DESC"))
-        role_counts = {str(r[0]): int(r[1]) for r in roles_res.fetchall()}
+        if cached_role_counts is not None:
+            role_counts = cached_role_counts
+        else:
+            roles_res = await conn.execute(
+                text("SELECT COALESCE(role, 'UNKNOWN'), COUNT(*) FROM user_kpi_data GROUP BY role ORDER BY COUNT(*) DESC")
+            )
+            role_counts = {str(r[0]): int(r[1]) for r in roles_res.fetchall()}
+            if role_counts:
+                _kpi_role_counts_cache["data"] = role_counts
+                _kpi_role_counts_cache["expires_at"] = now_roles + _SPREADSHEET_MEM_CACHE_TTL_SECONDS
 
         usernames = [r["username"] for r in rows if r.get("username")]
         history_by_user: dict[str, Any] = {}
@@ -2692,7 +2845,7 @@ async def clean_spreadsheet_data(
 
     from app.api.routes.chat_helpers import clear_user_context_cache
     clear_user_context_cache()
-    _history_periods_cache["expires_at"] = 0.0
+    _clear_admin_spreadsheet_caches()
     try:
         from app.database.redis_client import get_redis_client
         from app.utils.cache import flush_cache

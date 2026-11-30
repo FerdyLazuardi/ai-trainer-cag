@@ -102,7 +102,7 @@ async def fetch_openrouter_generation_usage(
             settings.openrouter_base_url.rstrip("/") + "/generation",
             headers={"Authorization": f"Bearer {settings.openrouter_api_key}"},
             params={"id": generation_id},
-            timeout=10,
+            timeout=3.0,
         )
 
     if client is None:

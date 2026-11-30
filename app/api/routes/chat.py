@@ -300,9 +300,26 @@ async def _prepare_cag_context(
             "skip_cache": skip_cache,
         }
 
+    async def _load_ltm_profile() -> dict[str, str]:
+        if not ltm_eligible:
+            return {"learning_summary": ""}
+        now_ltm = time.monotonic()
+        cached_ltm = _ltm_profile_cache.get(user_id)
+        if cached_ltm and now_ltm < cached_ltm[0]:
+            return cached_ltm[1]
+        profile = {"learning_summary": ""}
+        async with AsyncSessionLocal() as session:
+            user_profile_obj = await session.get(UserLTMMemory, user_id)
+        if user_profile_obj is not None:
+            profile = {"learning_summary": user_profile_obj.learning_summary or ""}
+        if len(_ltm_profile_cache) >= 2048:
+            _ltm_profile_cache.pop(next(iter(_ltm_profile_cache)), None)
+        _ltm_profile_cache[user_id] = (now_ltm + 60.0, profile)
+        return profile
+
     logger.debug(f"[TIMING] pre-history: {time.perf_counter()-_t0:.2f}s")
     _t_hist = time.perf_counter()
-    user_context, (summary, recent_history) = await asyncio.gather(
+    user_context, (summary, recent_history), ltm_profile = await asyncio.gather(
         _build_enriched_user_context(current_user),
         get_or_summarize_history(
             conversation_id=conversation_id,
@@ -310,27 +327,13 @@ async def _prepare_cag_context(
             max_fresh_turns=settings.max_fresh_turns,
             persist=False,
         ),
+        _load_ltm_profile(),
     )
     asyncio.create_task(_schedule_summary_refresh(conversation_id))
-    logger.debug(f"[TIMING] history+user_ctx: {time.perf_counter()-_t_hist:.2f}s")
+    logger.debug(f"[TIMING] history+user_ctx+ltm: {time.perf_counter()-_t_hist:.2f}s")
     if (recent_history or summary) and len(resolved_query.split()) <= 3:
         skip_cache = True
         logger.debug("Cache lookup skipped - short follow-up query (context-dependent)")
-
-    ltm_profile = {"learning_summary": ""}
-    if ltm_eligible:
-        now_ltm = time.monotonic()
-        cached_ltm = _ltm_profile_cache.get(user_id)
-        if cached_ltm and now_ltm < cached_ltm[0]:
-            ltm_profile = cached_ltm[1]
-        else:
-            async with AsyncSessionLocal() as session:
-                user_profile_obj = await session.get(UserLTMMemory, user_id)
-            if user_profile_obj is not None:
-                ltm_profile = {"learning_summary": user_profile_obj.learning_summary or ""}
-            if len(_ltm_profile_cache) >= 2048:
-                _ltm_profile_cache.pop(next(iter(_ltm_profile_cache)), None)
-            _ltm_profile_cache[user_id] = (now_ltm + 60.0, ltm_profile)
 
     was_personalized = compute_was_personalized(
         ltm_profile=ltm_profile,
@@ -1204,7 +1207,7 @@ async def chat_stream(
                             intent_scores=stream_intent_scores,
                         )
                     )
-                await asyncio.gather(*post_tasks)
+                await asyncio.wait_for(asyncio.gather(*post_tasks), timeout=5.0)
             except Exception as bg_err:
                 logger.warning(f"Stream background task error: {bg_err}")
         except Exception as e:

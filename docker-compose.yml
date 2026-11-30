@@ -17,9 +17,9 @@ services:
       POSTGRES_PORT: "5432"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      POSTGRES_POOL_SIZE: "4"
-      POSTGRES_MAX_OVERFLOW: "4"
-      MAX_CONCURRENT_PIPELINES: "8"
+      POSTGRES_POOL_SIZE: "12"
+      POSTGRES_MAX_OVERFLOW: "12"
+      MAX_CONCURRENT_PIPELINES: "24"
       WEB_CONCURRENCY: "${WEB_CONCURRENCY:-1}"
       RETRIEVAL_MODE: cag
       CAG_KB_SOURCE: moodle
@@ -64,6 +64,18 @@ services:
   postgres:
     image: postgres:16
     container_name: cag-lms-postgres
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "work_mem=16MB"
+      - "-c"
+      - "effective_cache_size=1GB"
+      - "-c"
+      - "maintenance_work_mem=128MB"
+      - "-c"
+      - "random_page_cost=1.1"
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-cag_lms}"
       POSTGRES_USER: "${POSTGRES_USER:-admin}"

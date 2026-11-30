@@ -26,6 +26,7 @@ from app.database.models import UserKPIData, BranchData, UserKPIHistory
 
 PAGE_LIMIT = 1000
 STAGING_BATCH = 1000
+UPSERT_BATCH_SIZE = 250  # multi-row INSERT batch (keeps bind params well under asyncpg's 32,767 limit)
 MAX_PAGES = 50  # hard guard: 50 x 1000 = 50k rows ceiling
 PER_PAGE_TIMEOUT = 90.0  # each page ~4MB, must stay under CF 120s
 PAGE_RETRY_COUNT = 3
@@ -303,9 +304,9 @@ async def _fetch_legacy_single(
 
 
 async def _upsert_users_staged(session: AsyncSession, users_list: list[dict]) -> tuple[int, set[str]]:
-    users_updated = 0
-    incoming: set[str] = set()
-    batch_count = 0
+    # Deduplicate by conflict key (last row wins) so multi-row ON CONFLICT DO UPDATE never hits
+    # PostgreSQL's "command cannot affect row a second time" error.
+    deduped: dict[str, dict] = {}
     for row in users_list:
         try:
             if not isinstance(row, dict):
@@ -320,36 +321,32 @@ async def _upsert_users_staged(session: AsyncSession, users_list: list[dict]) ->
                         break
             if not username:
                 continue
-            fields = _extract_user_fields(row, username, username_key)
-            stmt = insert(UserKPIData).values(**fields)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["username"],
-                set_={
-                    "full_name": stmt.excluded.full_name,
-                    "periode": stmt.excluded.periode,
-                    "role": stmt.excluded.role,
-                    "point_norm": stmt.excluded.point_norm,
-                    "data": stmt.excluded.data,
-                },
-            )
-            await session.execute(stmt)
-            incoming.add(username)
-            users_updated += 1
-            batch_count += 1
-            if batch_count >= STAGING_BATCH:
-                await session.flush()
-                batch_count = 0
+            deduped[username] = _extract_user_fields(row, username, username_key)
         except Exception as e:
             logger.warning(f"Error parsing user row: {e}")
-    if batch_count:
+
+    rows = list(deduped.values())
+    for i in range(0, len(rows), UPSERT_BATCH_SIZE):
+        batch = rows[i : i + UPSERT_BATCH_SIZE]
+        stmt = insert(UserKPIData).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["username"],
+            set_={
+                "full_name": stmt.excluded.full_name,
+                "periode": stmt.excluded.periode,
+                "role": stmt.excluded.role,
+                "point_norm": stmt.excluded.point_norm,
+                "data": stmt.excluded.data,
+            },
+        )
+        await session.execute(stmt)
+    if rows:
         await session.flush()
-    return users_updated, incoming
+    return len(rows), set(deduped.keys())
 
 
 async def _upsert_branches_staged(session: AsyncSession, branches_list: list[dict]) -> tuple[int, set[str]]:
-    branches_updated = 0
-    incoming: set[str] = set()
-    batch_count = 0
+    deduped: dict[str, dict] = {}
     for row in branches_list:
         try:
             if not isinstance(row, dict):
@@ -364,29 +361,27 @@ async def _upsert_branches_staged(session: AsyncSession, branches_list: list[dic
                         break
             if not point:
                 continue
-            fields = _extract_branch_fields(row, point, point_key)
-            stmt = insert(BranchData).values(**fields)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["point"],
-                set_={
-                    "nama_cabang": stmt.excluded.nama_cabang,
-                    "point_norm": stmt.excluded.point_norm,
-                    "periode": stmt.excluded.periode,
-                    "data": stmt.excluded.data,
-                },
-            )
-            await session.execute(stmt)
-            incoming.add(point)
-            branches_updated += 1
-            batch_count += 1
-            if batch_count >= STAGING_BATCH:
-                await session.flush()
-                batch_count = 0
+            deduped[point] = _extract_branch_fields(row, point, point_key)
         except Exception as e:
             logger.warning(f"Error parsing branch row: {e}")
-    if batch_count:
+
+    rows = list(deduped.values())
+    for i in range(0, len(rows), UPSERT_BATCH_SIZE):
+        batch = rows[i : i + UPSERT_BATCH_SIZE]
+        stmt = insert(BranchData).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["point"],
+            set_={
+                "nama_cabang": stmt.excluded.nama_cabang,
+                "point_norm": stmt.excluded.point_norm,
+                "periode": stmt.excluded.periode,
+                "data": stmt.excluded.data,
+            },
+        )
+        await session.execute(stmt)
+    if rows:
         await session.flush()
-    return branches_updated, incoming
+    return len(rows), set(deduped.keys())
 
 
 async def sync_kpi_from_spreadsheet(session: AsyncSession) -> dict:
@@ -506,9 +501,7 @@ async def sync_kpi_from_spreadsheet(session: AsyncSession) -> dict:
 
 
 async def _upsert_history_staged(session: AsyncSession, history_list: list[dict]) -> tuple[int, set[tuple[str, str, str]]]:
-    history_updated = 0
-    incoming: set[tuple[str, str, str]] = set()
-    batch_count = 0
+    deduped: dict[tuple[str, str, str], dict] = {}
     for row in history_list:
         try:
             if not isinstance(row, dict):
@@ -524,28 +517,27 @@ async def _upsert_history_staged(session: AsyncSession, history_list: list[dict]
             if not username:
                 continue
             fields = _extract_history_fields(row, username, username_key)
-            stmt = insert(UserKPIHistory).values(**fields)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["username", "periode", "timeframe"],
-                set_={
-                    "full_name": stmt.excluded.full_name,
-                    "role": stmt.excluded.role,
-                    "point_norm": stmt.excluded.point_norm,
-                    "data": stmt.excluded.data,
-                },
-            )
-            await session.execute(stmt)
-            incoming.add((username, fields["periode"], fields["timeframe"]))
-            history_updated += 1
-            batch_count += 1
-            if batch_count >= STAGING_BATCH:
-                await session.flush()
-                batch_count = 0
+            deduped[(username, fields["periode"], fields["timeframe"])] = fields
         except Exception as e:
             logger.warning(f"Error parsing history row: {e}")
-    if batch_count:
+
+    rows = list(deduped.values())
+    for i in range(0, len(rows), UPSERT_BATCH_SIZE):
+        batch = rows[i : i + UPSERT_BATCH_SIZE]
+        stmt = insert(UserKPIHistory).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["username", "periode", "timeframe"],
+            set_={
+                "full_name": stmt.excluded.full_name,
+                "role": stmt.excluded.role,
+                "point_norm": stmt.excluded.point_norm,
+                "data": stmt.excluded.data,
+            },
+        )
+        await session.execute(stmt)
+    if rows:
         await session.flush()
-    return history_updated, incoming
+    return len(rows), set(deduped.keys())
 
 
 async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = "score_trend") -> dict:

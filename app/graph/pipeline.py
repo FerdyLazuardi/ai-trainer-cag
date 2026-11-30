@@ -544,7 +544,7 @@ async def _load_h2_topics(user_role: str = "ALL") -> list[str]:
 
 
 _active_kb_cache: dict[str, Any] = {"hash": "", "content": "", "expires_at": 0.0}
-_role_kb_cache: dict[tuple[int, str], str] = {}
+_role_kb_cache: dict[tuple[str | int, str], str] = {}
 _kb_cache_lock: asyncio.Lock | None = None
 
 
@@ -896,7 +896,12 @@ def _filter_kb_by_role(kb_text: str, user_role: str) -> str:
         return kb_text
     
     role = user_role.upper().strip()
-    cache_key = (hash(kb_text), role)
+    kb_key: str | int = (
+        _active_kb_cache["hash"]
+        if (_active_kb_cache.get("hash") and kb_text is _active_kb_cache.get("content"))
+        else hash(kb_text)
+    )
+    cache_key = (kb_key, role)
     cached_filtered = _role_kb_cache.get(cache_key)
     if cached_filtered is not None:
         return cached_filtered

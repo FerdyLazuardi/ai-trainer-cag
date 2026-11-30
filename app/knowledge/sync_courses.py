@@ -103,8 +103,7 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
         logger.warning("Course catalog payload empty — skipping sync to avoid wipe")
         return {"status": "failed", "message": "empty payload"}
 
-    incoming_ids: set[int] = set()
-    courses_updated = 0
+    deduped_courses: dict[int, dict] = {}
 
     for row in courses_list:
         if not isinstance(row, dict):
@@ -142,13 +141,19 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
         if not fullname:
             continue
 
-        stmt = insert(CourseCatalog).values(
-            id=course_id,
-            fullname=fullname,
-            category=category,
-            status="Aktif",
-            url=url,
-        )
+        deduped_courses[course_id] = {
+            "id": course_id,
+            "fullname": fullname,
+            "category": category,
+            "status": "Aktif",
+            "url": url,
+        }
+
+    rows = list(deduped_courses.values())
+    batch_size = 250
+    for i in range(0, len(rows), batch_size):
+        batch = rows[i : i + batch_size]
+        stmt = insert(CourseCatalog).values(batch)
         stmt = stmt.on_conflict_do_update(
             index_elements=["id"],
             set_={
@@ -159,8 +164,9 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
             },
         )
         await session.execute(stmt)
-        incoming_ids.add(course_id)
-        courses_updated += 1
+
+    incoming_ids = set(deduped_courses.keys())
+    courses_updated = len(rows)
 
     courses_deleted = 0
     if incoming_ids:

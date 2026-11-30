@@ -163,7 +163,7 @@ class Settings(BaseSettings):
     dev_bypass_enabled: bool = Field(default=False, alias="DEV_BYPASS_ENABLED")
 
     # ─── Concurrency / Backpressure ─────────────────────────────────────────
-    max_concurrent_pipelines: int = 8
+    max_concurrent_pipelines: int = 24
     pipeline_acquire_timeout_s: float = 5.0
     pipeline_total_timeout_s: float = 120.0
     pipeline_stream_stall_timeout_s: float = 75.0

@@ -21,6 +21,11 @@ async def _strip_openai_ua(request: httpx.Request) -> None:
 def _shared_http_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(
         timeout=httpx.Timeout(80.0, connect=10.0),
+        limits=httpx.Limits(
+            max_connections=64,
+            max_keepalive_connections=32,
+            keepalive_expiry=60.0,
+        ),
         event_hooks={"request": [_strip_openai_ua]},
     )
 

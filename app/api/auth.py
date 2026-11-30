@@ -156,8 +156,15 @@ async def get_current_user(
         return user
 
     redis = get_redis_client()
-    rate_limit_key = f"rate_limit:{user.user_id}"
-    limit = settings.rate_limit_per_minute
+    path = request.url.path.rstrip("/") if request and getattr(request, "url", None) else ""
+    method = (getattr(request, "method", "GET") or "GET").upper()
+    is_chat_generation = method == "POST" and path.endswith(("/chat", "/chat/stream"))
+    if is_chat_generation:
+        rate_limit_key = f"rate_limit:{user.user_id}"
+        limit = settings.rate_limit_per_minute
+    else:
+        rate_limit_key = f"rate_limit_ro:{user.user_id}"
+        limit = max(settings.rate_limit_per_minute * 6, 60)
 
     try:
         pipe = redis.pipeline()
