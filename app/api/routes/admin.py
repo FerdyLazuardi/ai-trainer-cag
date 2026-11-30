@@ -3,7 +3,7 @@ import asyncio
 import base64
 import secrets
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Security
@@ -170,18 +170,108 @@ async def _backfill_agent_logs(updates: list[dict[str, Any]]) -> None:
         pass
 
 
+_WIB_TZ = timezone(timedelta(hours=7))
+_ADMIN_LOGS_CACHE_TTL_SECONDS = 45
+
+
+def _parse_date_bound(raw: str | None, *, is_end: bool) -> tuple[datetime | None, bool]:
+    """Parse YYYY-MM-DD or ISO-8601 datetime bound.
+
+    Returns (aware_datetime, is_exclusive_upper). Date-only end bounds advance
+    to the next midnight WIB so the entire `date_to` calendar day is included.
+    """
+    if not isinstance(raw, str):
+        return None, False
+    s = raw.strip()
+    if not s:
+        return None, False
+    try:
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            d = date.fromisoformat(s)
+            dt = datetime(d.year, d.month, d.day, tzinfo=_WIB_TZ)
+            if is_end:
+                return dt + timedelta(days=1), True
+            return dt, False
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_WIB_TZ)
+        return dt, False
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid date parameter '{s}'. Use YYYY-MM-DD or ISO-8601 datetime.",
+        )
+
+
+async def _get_cached_logs_response(cache_key: str) -> Dict[str, Any] | None:
+    try:
+        from app.database.redis_client import get_redis_client
+
+        raw = await asyncio.wait_for(get_redis_client().get(cache_key), timeout=1.5)
+        if raw:
+            return json.loads(raw)
+    except Exception:
+        pass
+    return None
+
+
+async def _set_cached_logs_response(cache_key: str, payload: Dict[str, Any]) -> None:
+    try:
+        from app.database.redis_client import get_redis_client
+
+        await asyncio.wait_for(
+            get_redis_client().set(
+                cache_key,
+                json.dumps(payload, default=str),
+                ex=_ADMIN_LOGS_CACHE_TTL_SECONDS,
+            ),
+            timeout=1.5,
+        )
+    except Exception:
+        pass
+
+
 @router.get("/logs", summary="Get aggregated logs for Dashboard")
 async def get_dashboard_logs(
     limit: int = Query(default=100, ge=1, le=500),
     cursor: str | None = Query(default=None, description="Opaque pagination cursor from a prior response's next_cursor"),
+    date_from: str | None = Query(default=None, description="Inclusive start date (YYYY-MM-DD in WIB or ISO-8601 datetime)"),
+    date_to: str | None = Query(default=None, description="Inclusive end date (YYYY-MM-DD in WIB or ISO-8601 datetime)"),
+    refresh: bool = Query(default=False, description="Bypass short Redis summary cache"),
     _=Depends(verify_api_key),
 ) -> Dict[str, Any]:
-    decoded = _decode_cursor(cursor) if cursor else None
+    cursor_str = cursor if isinstance(cursor, str) and cursor.strip() else None
+    norm_from = date_from.strip() if isinstance(date_from, str) and date_from.strip() else None
+    norm_to = date_to.strip() if isinstance(date_to, str) and date_to.strip() else None
+    bypass_cache = refresh if isinstance(refresh, bool) else False
+
+    decoded = _decode_cursor(cursor_str) if cursor_str else None
+    start_dt, _ = _parse_date_bound(norm_from, is_end=False)
+    end_dt, end_exclusive = _parse_date_bound(norm_to, is_end=True)
+
+    cache_key: str | None = None
+    if not decoded:
+        cache_key = f"cag:admin:logs:v1:{limit}:{norm_from or 'all'}:{norm_to or 'all'}"
+        if not bypass_cache:
+            cached_payload = await _get_cached_logs_response(cache_key)
+            if cached_payload is not None:
+                return cached_payload
 
     # cache_lookup rows are observability events (intentional, see audit
     # 5.11) — counted in KPIs/intents/trends but NOT in Recent Logs (would
     # show the same query 3-4× as a fake routing bug).
     chat_where = "(endpoint != 'cache_lookup' OR endpoint IS NULL)"
+
+    date_clauses: list[str] = []
+    date_params: dict[str, Any] = {}
+    if start_dt is not None:
+        date_clauses.append("AND created_at >= :date_from")
+        date_params["date_from"] = start_dt
+    if end_dt is not None:
+        op = "<" if end_exclusive else "<="
+        date_clauses.append(f"AND created_at {op} :date_to")
+        date_params["date_to"] = end_dt
+    date_where = " ".join(date_clauses)
 
     # Keyset pagination: strict (created_at, id) less-than to avoid duplicates
     # on shared-second timestamps. OR form keeps it valid SQLAlchemy text()
@@ -208,16 +298,18 @@ async def get_dashboard_logs(
                    username, full_name, position, point, area, regional, pulau
             FROM agent_logs
             WHERE {chat_where}
+              {date_where}
               {cursor_clause}
             ORDER BY created_at DESC, id DESC
             LIMIT :limit
-        """, {"limit": recent_limit, **cursor_params})
+        """, {"limit": recent_limit, **date_params, **cursor_params})
         kpi_row = None
         perf = None
         intents_rows = []
         trends_rows = []
         users_rows = []
     else:
+        trends_date_filter = date_where if date_clauses else "AND created_at > NOW() - INTERVAL '30 days'"
         kpi_q, intents_q, trends_q, logs_q, users_q, perf_q = await asyncio.gather(
             _run_one(f"""
                 SELECT COUNT(*),
@@ -228,16 +320,20 @@ async def get_dashboard_logs(
                        SUM(or_cost)
                 FROM agent_logs
                 WHERE {chat_where}
-            """),
-            _run_one(f"SELECT intent, COUNT(*) AS count FROM agent_logs WHERE {chat_where} GROUP BY intent"),
+                  {date_where}
+            """, date_params or None),
+            _run_one(
+                f"SELECT intent, COUNT(*) AS count FROM agent_logs WHERE {chat_where} {date_where} GROUP BY intent",
+                date_params or None,
+            ),
             _run_one(f"""
                 SELECT DATE(created_at) AS date, COUNT(*) AS queries
                 FROM agent_logs
                 WHERE {chat_where}
-                  AND created_at > NOW() - INTERVAL '30 days'
+                  {trends_date_filter}
                 GROUP BY DATE(created_at)
                 ORDER BY date ASC
-            """),
+            """, date_params or None),
             _run_one(f"""
                 SELECT created_at, id, intent, latency_ms, cache_hit, query, answer,
                        conversation_id, llm_tokens_used, chunks_retrieved,
@@ -247,9 +343,10 @@ async def get_dashboard_logs(
                        username, full_name, position, point, area, regional, pulau
                 FROM agent_logs
                 WHERE {chat_where}
+                  {date_where}
                 ORDER BY created_at DESC, id DESC
                 LIMIT :limit
-            """, {"limit": recent_limit}),
+            """, {"limit": recent_limit, **date_params}),
             _run_one("""
                 SELECT user_id, learning_summary, updated_at
                 FROM user_ltm_memories
@@ -510,7 +607,7 @@ async def get_dashboard_logs(
     ]
 
     adoption_meta: dict[str, Any] = {}
-    if not cursor:
+    if not decoded:
         try:
             async with engine.connect() as conn:
                 pt_hc_res = await conn.execute(
@@ -559,7 +656,7 @@ async def get_dashboard_logs(
         except Exception:
             pass
 
-    return {
+    response_payload = {
         "kpis": {
             "total_queries": total,
             "avg_latency": avg_latency,
@@ -580,7 +677,16 @@ async def get_dashboard_logs(
         "next_cursor": next_cursor,
         "users": users,
         "adoption": adoption_meta,
+        "range": {
+            "date_from": norm_from,
+            "date_to": norm_to,
+        },
     }
+
+    if cache_key is not None:
+        await _set_cached_logs_response(cache_key, response_payload)
+
+    return response_payload
 
 
 @router.get("/kb", summary="Get active KB text")

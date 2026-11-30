@@ -1,0 +1,1481 @@
+:root {
+    --primary-color: #7D50A1;
+    --primary-color-shadow: rgba(125, 80, 161, 0.4);
+    --bg-light: #f8fafc;
+    --shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
+}
+
+/* Global smooth theme-swap transition */
+#chat-box,
+#chat-box *,
+#chat-toggle,
+#chat-toggle::before,
+#prompt,
+.send-btn {
+    transition: background-color 0.35s ease, color 0.35s ease,
+                border-color 0.35s ease, box-shadow 0.35s ease;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Scope Inter ke elemen widget (host Moodle page mengontrol body) */
+#chat-toggle,
+#chat-box,
+#chat-box * {
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Jangan timpa font ikon Font Awesome (selector #chat-box * di atas
+   spesifisitasnya mengalahkan .fas, jadi ikon perlu di-restore eksplisit) */
+#chat-toggle i,
+#chat-box i,
+#chat-box .fa,
+#chat-box .fas,
+#chat-box .far,
+#chat-box .fab {
+    font-family: "Font Awesome 6 Free", "Font Awesome 6 Brands" !important;
+}
+
+/* ================= FLOATING BUTTON ================= */
+#chat-toggle {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: var(--primary-color);
+    color: white;
+    border: none;
+    font-size: 26px;
+    cursor: pointer;
+    box-shadow: 0 6px 20px var(--primary-color-shadow);
+    z-index: 10000;
+    /* NO overflow:hidden here — that was clipping the pulse ring.
+       The morph icons are positioned absolute and stay within the
+       button naturally. */
+    transition: background-color 0.35s ease, box-shadow 0.35s ease;
+}
+
+/* Two icons stacked; both positioned absolute, cross-fade + rotate on
+   body.chat-open. bg of #chat-toggle stays purple throughout. */
+.chat-toggle-icon {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 32px;
+    height: 32px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: white;
+    transition: opacity 0.3s ease, transform 0.3s ease;
+    pointer-events: none;
+}
+.icon-messenger { opacity: 1; transform: rotate(0deg) scale(1); }
+.icon-close     { opacity: 0; transform: rotate(-90deg) scale(0.5); font-size: 24px; }
+
+body.chat-open .icon-messenger { opacity: 0; transform: rotate(90deg) scale(0.5); }
+body.chat-open .icon-close     { opacity: 1; transform: rotate(0deg) scale(1); }
+body.chat-open #chat-toggle,
+body.chat-open #chat-toggle::before,
+body.chat-open #chat-toggle.pulse,
+body.chat-open #chat-toggle.pulse::before {
+    animation: none !important;
+}
+
+/* ================= PULSE: subtle button zoom + OUTWARD halo =================
+   Two layered animations:
+   1) Button itself: gentle scale 1 → 1.06 → 1 (the original pulseBtn)
+   2) ::before ring: purple shadow expands outward 0 → 18px → 0 (halo)
+   The ring is on ::before, NOT clipped (overflow:hidden removed above),
+   and uses pointer-events:none so it doesn't block clicks. */
+#chat-toggle.pulse {
+    animation: pulseBtn 2.2s ease-in-out infinite;
+}
+
+@keyframes pulseBtn {
+    0%, 100% { transform: scale(1); }
+    50%      { transform: scale(1.06); }
+}
+
+#chat-toggle.pulse::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    pointer-events: none;
+    z-index: -1;
+    animation: purpleRing 2s infinite;
+}
+
+@keyframes purpleRing {
+    0%   { box-shadow: 0 0 0 0 rgba(125, 80, 161, 0.6); }
+    70%  { box-shadow: 0 0 0 18px rgba(125, 80, 161, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(125, 80, 161, 0); }
+}
+
+/* BADGE */
+#chat-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    background: #dc2626;
+    color: white;
+    font-size: 13px;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    border: 2px solid #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    animation: pulseBadge 2.2s ease-in-out infinite;
+    box-shadow: 0 2px 8px rgba(220, 38, 38, 0.55);
+    pointer-events: none;
+}
+#chat-badge[hidden],
+body.chat-open #chat-badge {
+    display: none !important;
+}
+
+@keyframes pulseBadge {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.15); }
+}
+
+/* ================= ICON SWITCH ================= */
+#chat-icon {
+    transition: transform .1s ease, opacity .2s ease;
+}
+
+.icon-animate {
+    transform: rotate(180deg) scale(0.6);
+    opacity: 0;
+}
+
+/* ================= CHAT BOX ================= */
+#chat-box {
+    position: fixed;
+    bottom: 96px;
+    right: 20px;
+    width: min(400px, 90vw);
+    height: min(600px, 80vh);
+    background: var(--bg-light);
+    border-radius: 20px;
+    box-shadow: var(--shadow);
+    display: none;
+    flex-direction: column;
+    overflow: hidden;
+    z-index: 9999;
+}
+
+/* ================= HEADER ================= */
+#chat-header {
+    background: var(--primary-color);
+    color: white;
+    padding: 16px 20px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 2;
+    position: relative;
+}
+
+.header-info { display: flex; align-items: center; gap: 10px; }
+
+/* ONLINE GLOW */
+.online-dot {
+    width: 10px;
+    height: 10px;
+    background: #22c55e;
+    border-radius: 50%;
+    box-shadow: 0 0 0 rgba(34, 197, 94, 0.7);
+    animation: pulseGreen 2s infinite;
+}
+
+@keyframes pulseGreen {
+    0% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.7); }
+    70% { box-shadow: 0 0 0 10px rgba(34, 197, 94, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0); }
+}
+
+/* ================= MESSAGES ================= */
+#chat-messages {
+    flex: 1;
+    padding: 20px;
+    overflow-y: auto;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    z-index: 1;
+    position: relative;
+}
+
+.msg { display: flex; width: 100%; }
+.msg.user { justify-content: flex-end; }
+.msg.ai {
+    justify-content: flex-start;
+    flex-direction: column;
+    align-items: flex-start;
+}
+
+.ban-countdown-msg {
+    width: 100%;
+    text-align: center;
+    font-size: 11px;
+    line-height: 1.4;
+    color: #64748b;
+    padding: 0 12px;
+    margin-top: -6px;
+}
+
+.bubble {
+    max-width: 92%;
+    padding: 12px 16px;
+    border-radius: 15px;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.bubble.user {
+    background: var(--primary-color);
+    color: white;
+    border-bottom-right-radius: 2px;
+}
+
+.bubble.ai {
+    background: #fafafa;
+    color: #1e293b;
+    border-bottom-left-radius: 2px;
+}
+
+.bubble .content {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.bubble .content a {
+    color: #7D50A1;
+    font-weight: 600;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    word-break: break-word;
+    cursor: pointer;
+}
+
+.bubble .content a:hover {
+    color: #5c357b;
+}
+
+.bubble p {
+    margin: 0;
+    line-height: 1.6;
+}
+
+.bubble strong {
+    color: #000;
+    font-weight: 600;
+}
+
+.bubble ul {
+    padding-left: 18px;
+    margin: 6px 0;
+}
+
+.bubble li {
+    margin-bottom: 6px;
+}
+
+/* ===== ORDERED LIST CLEAN VERSION ===== */
+
+.bubble .content ol {
+    padding-left: 22px;   /* agak masuk ke dalam */
+    margin: 8px 0;
+}
+
+.bubble .content ol li {
+    margin-bottom: 8px;
+    line-height: 1.6;
+}
+
+/* angka ikut warna text (hitam) */
+.bubble .content ol li::marker {
+    font-weight: 600;
+    color: #000;
+}
+
+/* ================= TYPING ================= */
+.typing { display: flex; gap: 4px; padding: 5px 0; }
+.dot { 
+    width: 3px; height: 3px; background: #94a3b8; border-radius: 50%; 
+    animation: bounce 1.4s infinite ease-in-out both;
+}
+.dot:nth-child(1) { animation-delay: -0.32s; }
+.dot:nth-child(2) { animation-delay: -0.16s; }
+
+@keyframes bounce {
+    0%, 80%, 100% { transform: scale(0); }
+    40% { transform: scale(1.0); }
+}
+
+/* ================= INPUT ================= */
+#chat-input {
+    border-top: 1px solid #f1f5f9;
+    padding: 15px 20px;
+    background: white;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    z-index: 2;
+    position: relative;
+}
+
+#prompt {
+    flex: 1;
+    border: 1px solid #e2e8f0;
+    border-radius: 25px;
+    padding: 10px 15px;
+    outline: none;
+    overflow-y: hidden;
+    resize: none;
+    max-height: 100px;
+}
+
+#prompt:focus { border-color: var(--primary-color); }
+
+#prompt:disabled {
+    background: #f8fafc;
+    color: #64748b;
+    cursor: not-allowed;
+}
+
+#prompt:disabled::placeholder {
+    font-size: 12px;
+    color: #64748b;
+}
+
+.send-btn {
+    background: var(--primary-color);
+    color: white;
+    border: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    cursor: pointer;
+    transition: background-color 0.3s ease, transform 0.2s ease;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.send-btn.cancel-mode {
+    background: #94a3b8;
+}
+
+.send-btn:disabled {
+    background: #cbd5e1;
+    cursor: not-allowed;
+    transform: none;
+}
+
+/* ── Coaching chip (small pill, right-aligned BELOW input area) ──────────── */
+#chat-actions {
+    padding: 4px 15px 10px;
+    background: white;
+    display: flex;
+    justify-content: flex-end;   /* right-align the chip */
+}
+
+.coaching-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: #64748b;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 999px;          /* pill shape */
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+}
+
+.coaching-chip:hover {
+    background: #f8fafc;
+    border-color: #cbd5e1;
+    color: #475569;
+    transform: translateY(-1px);
+}
+
+.coaching-chip i { font-size: 12px; }
+
+.coaching-chip.selected {
+    color: #fff;
+    background: var(--primary-color);
+    border-color: var(--primary-color);
+}
+
+.coaching-chip.selected:hover {
+    filter: brightness(1.08);
+    color: #fff;
+}
+
+#chat-messages::-webkit-scrollbar { width: 4px; }
+#chat-messages::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+
+/* ================= STREAMING CURSOR (sparkle ✦) =================
+   Bintang kecil yang "menulis" di ujung teks saat jawaban streaming.
+   Twinkle: pulse scale + shimmer opacity + rotasi halus — bukan blink kaku. */
+.streaming-cursor-inline {
+    display: inline-block;
+    color: var(--primary-color);
+    font-weight: 400;
+    font-style: normal;
+    font-family: 'Inter', -apple-system, sans-serif;
+    margin-left: 3px;
+    vertical-align: baseline;
+    animation: spark-write 0.9s ease-in-out infinite;
+    transform-origin: center;
+}
+
+@keyframes spark-write {
+    0%   { opacity: 0.35; transform: scale(0.8)  rotate(0deg); }
+    50%  { opacity: 1;    transform: scale(1.15) rotate(90deg); }
+    100% { opacity: 0.35; transform: scale(0.8)  rotate(180deg); }
+}
+
+/* ================= THINKING SPARKLE (✦ di indikator loading) =================
+   Gantiin 3 dots bounce: satu bintang purple yang berputar + bernafas,
+   dengan dua kelip kecil (::before/::after) biar hidup — gaya AI modern. */
+.ava-think-spark {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    color: var(--primary-color);
+    font-size: 16px;
+    line-height: 1;
+    font-style: normal;
+    font-family: 'Inter', -apple-system, sans-serif;
+    animation: spark-think 1.6s ease-in-out infinite;
+    transform-origin: center;
+    flex: 0 0 auto;
+}
+
+@keyframes spark-think {
+    0%   { transform: rotate(0deg)   scale(1);    opacity: 0.85; }
+    50%  { transform: rotate(180deg) scale(1.22); opacity: 1;    }
+    100% { transform: rotate(360deg) scale(1);    opacity: 0.85; }
+}
+
+/* Dua kelip mini di sudut, nyala bergantian */
+.ava-think-spark::before,
+.ava-think-spark::after {
+    content: "\2726";
+    position: absolute;
+    font-size: 7px;
+    color: var(--primary-color);
+    animation: spark-twinkle 1.6s ease-in-out infinite;
+}
+.ava-think-spark::before { top: -4px;    right: -5px; }
+.ava-think-spark::after  { bottom: -4px; left: -5px; animation-delay: -0.8s; }
+
+@keyframes spark-twinkle {
+    0%, 100% { opacity: 0;   transform: scale(0.4); }
+    50%      { opacity: 0.9; transform: scale(1);   }
+}
+
+/* Smooth bubble growth during streaming */
+.bubble.ai.streaming {
+    transition: none;
+}
+
+.bubble.ai .content {
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
+/* ================= CODE BLOCKS IN CHAT ================= */
+.bubble .content pre {
+    background: #1e293b;
+    color: #e2e8f0;
+    border-radius: 8px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+    margin: 6px 0;
+}
+
+.bubble .content code {
+    font-family: 'Fira Code', 'Cascadia Code', 'Consolas', monospace;
+    font-size: 12.5px;
+}
+
+.bubble .content p code,
+.bubble .content li code {
+    background: #f1f5f9;
+    color: #7D50A1;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+}
+
+/* ================= TABLES IN CHAT ================= */
+/* AI sering balas dengan tabel markdown. Widget chat sempit, jadi tabel 3+
+   kolom TIDAK dipaksa muat (itu bikin "Aspek" pecah jadi "As pe k"). Tiap sel
+   dapat lebar minimum + word-break normal (putus di spasi, bukan per huruf),
+   dan tabel boleh meluap -> scroll horizontal di dalam bubble. */
+.bubble .content table {
+    border-collapse: collapse;
+    margin: 8px 0;
+    font-size: 13px;
+    display: block;
+    overflow-x: auto;
+    max-width: 100%;
+    -webkit-overflow-scrolling: touch;
+}
+
+.bubble .content th,
+.bubble .content td {
+    border: 1px solid #e2e8f0;
+    padding: 8px 12px;
+    text-align: left;
+    vertical-align: top;
+    min-width: 120px;
+    word-break: normal;
+    overflow-wrap: break-word;
+}
+
+.bubble .content th {
+    background: #f8fafc;
+    font-weight: 600;
+    color: #1e293b;
+    white-space: nowrap;
+}
+
+.bubble .content tr:nth-child(even) td {
+    background: #fafafa;
+}
+
+/* ================= STREAMING STATUS INDICATOR ================= */
+.stream-status {
+    font-size: 11px;
+    color: #e11d48; /* soft red warning color */
+    margin-top: 6px;
+    margin-left: 12px; /* slightly indented to align with message content */
+    opacity: 0;
+    transition: opacity 0.3s ease;
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 8px;
+}
+
+.stream-status.visible {
+    opacity: 1;
+}
+
+.stream-status span::before {
+    content: "\f06a"; /* fa-exclamation-circle */
+    font-family: "Font Awesome 5 Free";
+    font-weight: 900;
+    margin-right: 6px;
+    display: inline-block;
+}
+
+.stream-retry-btn {
+    border: 1px solid #fda4af;
+    background: #ffe4e6;
+    color: #e11d48;
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.stream-retry-btn:hover {
+    background: #fecdd3;
+    border-color: #f43f5e;
+}
+
+.stream-retry-btn::before {
+    content: "\f2f9"; /* fa-redo-alt */
+    font-family: "Font Awesome 5 Free";
+    font-weight: 900;
+    margin-right: 4px;
+    display: inline-block;
+}
+
+
+/* ================= WELCOME SCREEN ================= */
+#ava-welcome {
+    /* Centered di area pesan kosong: margin:auto memusatkan di flex column */
+    margin: auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 24px 28px;
+    max-width: 320px;
+}
+
+.ava-welcome-title {
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.3;
+    color: #1e293b;
+    margin-bottom: 8px;
+    letter-spacing: -0.01em;
+}
+
+.ava-welcome-subtitle {
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1.6;
+    color: #64748b;
+    margin: 0;
+}
+
+/* ================= QUIZ LOCK STATE ================= */
+body.ava-quiz-locked #chat-toggle {
+    background: #94a3b8 !important;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.15) !important;
+    cursor: not-allowed;
+    animation: none !important;
+    transform: none !important;
+}
+
+body.ava-quiz-locked #chat-toggle::before {
+    animation: none !important;
+    box-shadow: none !important;
+}
+
+body.ava-quiz-locked #chat-toggle .icon-messenger {
+    color: #f1f5f9;
+    opacity: 0.9;
+}
+
+body.ava-quiz-locked #chat-toggle .icon-close {
+    opacity: 0 !important;
+}
+
+body.ava-quiz-locked #chat-badge,
+body.ava-quiz-locked #ava-popup,
+body.ava-quiz-locked #chat-box,
+body.ava-quiz-locked #ava-launcher-chips {
+    display: none !important;
+}
+
+body.ava-quiz-locked .ava-launcher-bubble {
+    cursor: default;
+    white-space: pre-line;
+}
+
+body.ava-quiz-locked .ava-launcher-bubble:hover {
+    transform: none;
+    box-shadow: 0 8px 26px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+/* ── Old coach toggle slider (header) — REMOVED, kept as no-op for safety ── */
+.coach-switch { display: none; }
+
+/* ── Coaching text button (next to delete + close in header) ────────────
+   Pure white button on the purple header. Inverted to purple when active
+   so the user sees coaching mode is ON. */
+.coaching-btn {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: #7D50A1;  /* purple text on white pill (default) */
+    background: white;
+    border: none;
+    border-radius: 6px;
+    padding: 4px 10px;
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease;
+    line-height: 1.2;
+}
+
+.coaching-btn:hover {
+    background: #f4ecfa;  /* very light purple tint on hover */
+}
+
+.coaching-btn.selected {
+    color: white;
+    background: #7D50A1;  /* purple (inverted) when active */
+}
+
+.coaching-btn.selected:hover {
+    background: #6b3f8e;  /* darker purple */
+}
+
+/* ── Mobile (HP) responsive: keep things compact ─────────────────────── */
+@media (max-width: 600px) {
+    #chat-box {
+        width: calc(100vw - 20px) !important;
+        right: 10px !important;
+        bottom: 84px !important;
+        height: 75vh !important;
+        max-height: 550px !important;
+    }
+    #chat-input {
+        padding: 10px 12px !important;
+    }
+    #prompt {
+        padding: 8px 12px !important;
+    }
+    .topics-btn {
+        height: 36px !important;
+    }
+    .send-btn {
+        width: 36px !important;
+        height: 36px !important;
+    }
+    #chat-toggle {
+        width: 56px;
+        height: 56px;
+        bottom: 15px;
+        right: 15px;
+        font-size: 22px;
+    }
+}
+
+/* ── Kebab menu (3-dot dropdown in header) ─────────────────────────── */
+.kebab-btn {
+    color: white;
+    background: transparent;
+    border: none;
+    padding: 4px 6px;
+    cursor: pointer;
+    font-size: 16px;
+    line-height: 1;
+    border-radius: 4px;
+    transition: background-color 0.15s ease;
+    position: relative;       /* anchor for ::before glow */
+}
+.kebab-btn:hover { background: rgba(255, 255, 255, 0.12); }
+
+/* ================= COACHING CTA BUTTON ================= */
+/* ════════════════════════════════════════════════════════════════════
+   MODE SWITCH — toggle Mentoring (default) ↔ Coaching di header chatbox.
+   Reuse #coach-cta-btn supaya semua caller lama tetap jalan. Label
+   dinamis ngikut mode aktif; thumb geser + ganti ikon (topi wisuda /
+   peluit) buat 3 lapis petunjuk: posisi + warna + ikon + teks.
+   ════════════════════════════════════════════════════════════════════ */
+.mode-switch {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.mode-switch-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
+    min-width: 66px;
+    text-align: right;
+    letter-spacing: 0.2px;
+    transition: color 0.25s ease;
+}
+
+.mode-switch-track {
+    position: relative;
+    width: 42px;
+    height: 22px;
+    background: rgba(255, 255, 255, 0.30);
+    border-radius: 999px;
+    transition: background 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    flex: 0 0 auto;
+}
+
+.mode-switch-thumb {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    background: #fff;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+    transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.mode-switch-thumb i {
+    font-size: 9px;
+    line-height: 1;
+}
+.mode-ico-mentor { color: var(--primary-color); display: inline; }
+.mode-ico-coach  { color: #fff; display: none; }
+
+/* ── State: Coaching aktif ── */
+.mode-switch.active .mode-switch-track {
+    background: #fff;
+}
+.mode-switch.active .mode-switch-thumb {
+    transform: translateX(20px);
+    background: var(--primary-color);
+}
+.mode-switch.active .mode-ico-mentor { display: none; }
+.mode-switch.active .mode-ico-coach  { display: inline; }
+
+.mode-switch:hover .mode-switch-track {
+    background: rgba(255, 255, 255, 0.45);
+}
+.mode-switch.active:hover .mode-switch-track {
+    background: rgba(255, 255, 255, 0.88);
+}
+.mode-switch:focus-visible .mode-switch-track {
+    box-shadow: 0 0 0 2px rgba(255,255,255,0.6);
+}
+
+
+
+
+
+/* ── Welcome-screen chips ────────────────────────────────────────────────── */
+.ava-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 16px;
+    justify-content: center;
+}
+.ava-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--primary-color);
+    background: #fff;
+    border: 1.5px solid var(--primary-color);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease, transform 0.15s ease;
+}
+.ava-chip:hover {
+    background: var(--primary-color);
+    color: #fff;
+    transform: translateY(-1px);
+}
+.ava-chip i { font-size: 12px; }
+
+/* ── In-chatbox confirm modal (delete chat) ──────────────────────────────── */
+.ava-modal-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(30, 41, 59, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    border-radius: 20px;
+    animation: ava-modal-fade 0.15s ease;
+}
+@keyframes ava-modal-fade { from { opacity: 0; } to { opacity: 1; } }
+.ava-modal-card {
+    background: #fff;
+    border-radius: 16px;
+    padding: 22px 20px;
+    width: min(280px, 85%);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    text-align: center;
+}
+.ava-modal-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: #1e293b;
+    margin: 0 0 6px 0;
+}
+.ava-modal-body {
+    font-size: 13px;
+    line-height: 1.5;
+    color: #64748b;
+    margin: 0 0 18px 0;
+}
+.ava-modal-actions { display: flex; gap: 10px; }
+.ava-modal-btn {
+    flex: 1;
+    padding: 9px 0;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 10px;
+    cursor: pointer;
+    border: none;
+    transition: filter 0.15s ease, background-color 0.15s ease;
+}
+.ava-modal-cancel {
+    background: #f1f5f9;
+    color: #475569;
+}
+.ava-modal-cancel:hover { background: #e2e8f0; }
+.ava-modal-confirm {
+    background: #ef4444;
+    color: #fff;
+}
+.ava-modal-confirm:hover { filter: brightness(0.93); }
+
+/* ── Auto-hook coaching offer card ──────────────────────────────────────── */
+.ava-coach-offer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: flex-start;
+    background: #f4f0fa;
+    border: 1px solid #e3d8f2;
+    border-radius: 14px;
+    padding: 12px 14px;
+    margin-top: 2px;
+    max-width: 85%;
+}
+.ava-offer-text {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #4b3a63;
+}
+.ava-offer-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #fff;
+    background: var(--primary-color);
+    border: none;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: filter 0.15s ease, transform 0.15s ease;
+}
+.ava-offer-btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+.ava-offer-btn i { font-size: 11px; }
+
+/* ── Pending-response popup (Varian 4: bubble + intensified FAB pulse) ──
+   Shown above the FAB when the AI finishes answering while the chatbox is
+   closed. Single slot — each new pending REPLACES the previous preview.
+   Click anywhere on the popup (or ×) opens the chatbox + dismisses. */
+.ava-popup {
+    position: fixed;
+    bottom: 94px;
+    right: 20px;
+    width: 280px;
+    max-width: calc(100vw - 60px);
+    background: #fafafa;
+    /* Match AI bubble exactly: no border, just shadow. */
+    border: none;
+    border-radius: 14px 14px 14px 4px;
+    padding: 11px 13px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.15);
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: #1e293b;
+    z-index: 10001;
+    cursor: pointer;
+    transform-origin: bottom right;
+    /* IN anim: 0.32s overshoot pop */
+    animation: ava-popup-in 0.32s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+}
+.ava-popup[hidden] { display: none !important; }
+
+/* Coaching theme: slightly tinted gray-blue bg to cue mode without screaming. */
+body.coaching-active .ava-popup {
+    background: #f5f7fb;
+}
+
+.ava-popup.fadeout {
+    animation: ava-popup-out 0.22s ease-out forwards;
+}
+
+@keyframes ava-popup-in {
+    from { opacity: 0; transform: translateY(8px) scale(0.92); }
+    to   { opacity: 1; transform: translateY(0)   scale(1);    }
+}
+@keyframes ava-popup-out {
+    from { opacity: 1; transform: translateY(0)    scale(1);    }
+    to   { opacity: 0; transform: translateY(-4px) scale(0.96); }
+}
+
+/* Tail arrow pointing down to FAB — matches popup bg (no border) */
+.ava-popup::after {
+    content: "";
+    position: absolute;
+    bottom: -8px;
+    right: 14px;
+    width: 0;
+    height: 0;
+    border-left: 8px solid transparent;
+    border-right: 8px solid transparent;
+    border-top: 9px solid #fafafa;
+    filter: drop-shadow(0 2px 1px rgba(0, 0, 0, 0.05));
+}
+body.coaching-active .ava-popup::after {
+    border-top-color: #f5f7fb;
+}
+
+.ava-popup-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.ava-popup-text {
+    flex: 1;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+}
+
+.ava-popup-close {
+    flex: 0 0 auto;
+    background: none;
+    border: none;
+    color: #94a3b8;
+    font-size: 11px;
+    cursor: pointer;
+    padding: 0;
+    line-height: 1;
+    margin-top: 2px;
+    transition: color 0.15s ease;
+}
+.ava-popup-close:hover { color: #475569; }
+
+/* ── FAB INTENSIFIED PULSE when there's a pending response ──
+   Triggered by adding .intensify class to #chat-toggle. Speed jumps from
+   6s → 1.8s (3.3x) and the glow expands further. The icon INSIDE the button
+   stays still — only the button itself pulses (the 6% scale is small
+   enough not to be visible on the child icon, so no counter-scale needed). */
+#chat-toggle.intensify {
+    animation: pulseBtn 1.8s ease-in-out infinite;
+}
+#chat-toggle.intensify::before {
+    animation: purpleRing 1.8s infinite;
+}
+
+/* When chatbox is open, kill BOTH normal and intensified pulse (existing rule
+   for body.chat-open covers the .pulse class; we extend it to .intensify). */
+body.chat-open #chat-toggle.intensify,
+body.chat-open #chat-toggle.intensify::before {
+    animation: none !important;
+}
+
+/* ── Topic-list button (slim gray, LEFT of textarea) ─────────────────────── */
+.topics-btn {
+    flex: 0 0 auto;
+    width: 30px;
+    height: 40px;
+    background: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 10px;
+    cursor: pointer;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.2s ease, color 0.2s ease;
+}
+.topics-btn:hover { background: #f1f5f9; color: #475569; }
+
+/* ── Section picker panel (in-chatbox accordion) ─────────────────────────── */
+.ava-panel-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(30, 41, 59, 0.45);
+    display: flex;
+    align-items: flex-end;
+    z-index: 60;
+    border-radius: 20px;
+    animation: ava-modal-fade 0.15s ease;
+}
+.ava-panel-card {
+    background: #fff;
+    width: 100%;
+    max-height: 80%;
+    border-radius: 16px 16px 20px 20px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.18);
+    overflow: hidden;
+}
+.ava-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 16px;
+    font-size: 14px;
+    font-weight: 700;
+    color: #1e293b;
+    border-bottom: 1px solid #f1f5f9;
+}
+.ava-panel-close { cursor: pointer; color: #94a3b8; font-size: 14px; }
+.ava-panel-close:hover { color: #475569; }
+.ava-panel-body { overflow-y: auto; padding: 8px; }
+.ava-panel-body::-webkit-scrollbar { width: 4px; }
+.ava-panel-body::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 10px; }
+.ava-panel-section { border-radius: 10px; overflow: hidden; }
+.ava-panel-sec-head {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 11px 12px;
+    background: #f8fafc;
+    border: none;
+    border-radius: 10px;
+    margin-top: 6px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    color: #334155;
+    cursor: pointer;
+    text-align: left;
+}
+.ava-panel-sec-head:hover { background: #f1f5f9; }
+.ava-panel-sec-head i { font-size: 11px; color: #94a3b8; transition: transform 0.2s ease; }
+.ava-panel-section.open .ava-panel-sec-head i { transform: rotate(180deg); }
+.ava-panel-items { display: none; flex-direction: column; gap: 4px; padding: 4px 4px 8px 4px; }
+.ava-panel-section.open .ava-panel-items { display: flex; }
+.ava-panel-item {
+    text-align: left;
+    padding: 9px 12px 9px 22px;
+    background: #fff;
+    border: none;
+    border-radius: 8px;
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--primary-color);
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+.ava-panel-item:hover { background: #f4f0fa; }
+.ava-panel-empty { padding: 18px; text-align: center; font-size: 13px; color: #64748b; }
+
+/* ════════════════════════════════════════════════════════════════════
+   ONBOARDING TUTORIAL — 4-step, masked rounded cutout
+   ════════════════════════════════════════════════════════════════════
+   Single dark overlay whose mask-image (an inline SVG with a rounded-rect
+   HOLE) cuts a perfectly rounded window out of the dim layer. The cutout
+   area is fully visible (no dim, no border) so the target's natural
+   colors stay untouched. A small tooltip card floats next to the
+   cutout with prev/next/skip navigation. */
+
+.ava-tour-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.62);
+    z-index: 20000;
+    pointer-events: auto;
+    cursor: pointer;
+    /* mask-image is set inline via JS (needs target rect + radius) */
+    -webkit-mask-image: linear-gradient(#000, #000);
+    mask-image: linear-gradient(#000, #000);
+}
+.ava-tour-overlay[hidden] { display: none !important; }
+
+.ava-tour-cutout {
+    position: fixed;
+    border-radius: 8px;
+    pointer-events: none;
+    z-index: 20001;
+    /* No border / no fill — the surrounding overlay's mask has a hole
+       here, so the cutout is just a transparent positioning box. */
+}
+.ava-tour-cutout[hidden] { display: none !important; }
+
+.ava-tour-tooltip {
+    position: fixed;
+    background: white;
+    color: #1e293b;
+    border-radius: 12px;
+    padding: 14px 16px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);
+    max-width: 260px;
+    font-size: 13px;
+    line-height: 1.5;
+    z-index: 20002;
+    animation: ava-tour-tooltip-in 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    pointer-events: auto;
+}
+.ava-tour-tooltip[hidden] { display: none !important; }
+
+.ava-tour-tooltip strong {
+    color: var(--primary-color);
+    display: block;
+    font-size: 14px;
+    margin-bottom: 4px;
+}
+
+.ava-tour-actions {
+    display: flex;
+    gap: 6px;
+    margin-top: 10px;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.ava-tour-dots {
+    display: flex;
+    gap: 4px;
+}
+
+.ava-tour-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #e2e8f0;
+    transition: background-color 0.2s ease, width 0.2s ease;
+}
+
+.ava-tour-dot.active {
+    background: var(--primary-color);
+    width: 18px;
+    border-radius: 3px;
+}
+
+.ava-tour-btn {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border: none;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: filter 0.15s ease, background-color 0.15s ease;
+}
+
+.ava-tour-btn-primary {
+    background: var(--primary-color);
+    color: white;
+}
+
+.ava-tour-btn-primary:hover { filter: brightness(1.1); }
+
+.ava-tour-btn-ghost {
+    background: transparent;
+    color: #94a3b8;
+}
+
+.ava-tour-btn-ghost:hover { color: #475569; }
+
+@keyframes ava-tour-tooltip-in {
+    from { opacity: 0; transform: translateY(6px) scale(0.95); }
+    to   { opacity: 1; transform: translateY(0)   scale(1);    }
+}
+
+/* Make sure the tutorial sits above EVERYTHING (chatbox, FAB, popups). */
+#ava-tour-tooltip,
+#ava-tour-overlay,
+#ava-tour-cutout { z-index: 20000; }
+
+/* ════════════════════════════════════════════════════════════════════
+   LAYOUT FIX — blocks-column diam-diam makan ruang meski isinya cuma
+   block AI Trainer yang di-`display:none`. Moodle/tema Space tetap
+   menghitung region ini "ada" secara grid, jadi konten utama halaman
+   ikut menyempit dan muncul gap kosong di kanan.
+
+   Fix: kalau blocks-column HANYA berisi block_ai_trainer (nggak ada
+   block lain), collapse total kolomnya jadi width:0 dan lebarkan
+   konten utama. Pakai :has()+:not() supaya kalau nanti ada block lain
+   ditaruh di region yang sama (mis. Calendar), kolom itu tetap tampil
+   normal — fix ini nggak nyentuh kasus itu.
+   ════════════════════════════════════════════════════════════════════ */
+section[data-region="blocks-column"]:has(> aside .block_ai_trainer):not(:has(> aside .block:not(.block_ai_trainer))) {
+    display: none !important;
+    width: 0 !important;
+    max-width: 0 !important;
+    flex: 0 0 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+
+section[data-region="blocks-column"]:has(> aside .block_ai_trainer):not(:has(> aside .block:not(.block_ai_trainer))) ~ * {
+    width: 100% !important;
+    max-width: 100% !important;
+    flex: 1 1 100% !important;
+}
+
+/* Rule KRUSIAL yang sebelumnya kelewat: konten utama (#region-main) berada
+   SEBELUM blocks-column di DOM, bukan sesudahnya, jadi combinator `~` di atas
+   tidak menyentuhnya. Tema Space memberi class .has-blocks pada #region-main
+   dan mengunci lebarnya (mis. 872px) selama halaman "punya block" — walaupun
+   kolomnya sendiri sudah 0px. Selector di bawah menarget sibling PERSIS
+   SEBELUM kolom yang sudah kita collapse, dan melebarkannya kembali. */
+*:has(+ section[data-region="blocks-column"]:has(> aside .block_ai_trainer):not(:has(> aside .block:not(.block_ai_trainer)))) {
+    width: 100% !important;
+    max-width: 100% !important;
+    flex: 1 1 100% !important;
+}
+
+*:has(> section[data-region="blocks-column"]:has(> aside .block_ai_trainer):not(:has(> aside .block:not(.block_ai_trainer)))) {
+    /* pastikan parent flex/grid-nya tidak menyisakan gap gutter kosong */
+    gap: 0 !important;
+}
+
+/* ════════════════════════════════════════════════════════════════════
+   SPARKLE ICON (✦) di FAB — pengganti fa-comment-dots.
+   Span glyph, bukan icon font, jadi bebas dari rule Font Awesome.
+   ════════════════════════════════════════════════════════════════════ */
+.ava-spark {
+    font-size: 34px;
+    font-weight: 400;
+    font-family: 'Inter', -apple-system, sans-serif !important;
+}
+
+@media (max-width: 600px) {
+    .ava-spark {
+        font-size: 28px;
+    }
+}
+
+/* ════════════════════════════════════════════════════════════════════
+   WELCOME LAUNCHER — Greeting Bubble + Close (×) + 3 KB Materi Chips
+   Muncul otomatis setelah 1s jika riwayat chat di Redis masih kosong.
+   ════════════════════════════════════════════════════════════════════ */
+.ava-launcher {
+    position: fixed;
+    bottom: 96px;
+    right: 20px;
+    width: min(330px, calc(100vw - 40px));
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 10px;
+    z-index: 10001;
+    transform-origin: bottom right;
+    animation: ava-launcher-in 0.34s cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
+    user-select: none;
+}
+.ava-launcher[hidden],
+body.chat-open .ava-launcher {
+    display: none !important;
+}
+
+.ava-launcher.fadeout {
+    animation: ava-launcher-out 0.22s ease-out forwards;
+}
+
+@keyframes ava-launcher-in {
+    from { opacity: 0; transform: translateY(10px) scale(0.92); }
+    to   { opacity: 1; transform: translateY(0)    scale(1);    }
+}
+@keyframes ava-launcher-out {
+    from { opacity: 1; transform: translateY(0)   scale(1);    }
+    to   { opacity: 0; transform: translateY(8px) scale(0.95); }
+}
+
+.ava-launcher-close {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: #ffffff;
+    color: #1e293b;
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background-color 0.18s ease, transform 0.18s ease;
+}
+.ava-launcher-close:hover {
+    background: #f1f5f9;
+    transform: scale(1.06);
+}
+
+.ava-launcher-bubble {
+    width: 100%;
+    background: #ffffff;
+    color: #0f172a;
+    border-radius: 16px 16px 4px 16px;
+    padding: 15px 18px;
+    box-shadow: 0 8px 26px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+    font-family: 'Inter', -apple-system, sans-serif;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.5;
+    cursor: pointer;
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.ava-launcher-bubble:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16), 0 3px 8px rgba(15, 23, 42, 0.08);
+}
+
+.ava-launcher-chips {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    width: 100%;
+    margin-top: 2px;
+}
+
+.ava-launcher-chip {
+    background: #ffffff;
+    color: var(--primary-color);
+    border: 1.5px solid var(--primary-color);
+    border-radius: 10px;
+    padding: 9px 16px;
+    font-family: 'Inter', -apple-system, sans-serif;
+    font-size: 13.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    text-align: right;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 3px 10px rgba(125, 80, 161, 0.10);
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+}
+.ava-launcher-chip:hover {
+    background: var(--primary-color);
+    color: #ffffff;
+    transform: translateY(-1px);
+    box-shadow: 0 5px 14px var(--primary-color-shadow);
+}
+
+@media (max-width: 600px) {
+    .ava-launcher {
+        bottom: 84px;
+        right: 15px;
+        width: min(300px, calc(100vw - 30px));
+    }
+}
+

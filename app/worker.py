@@ -272,9 +272,18 @@ async def sync_ltm_task(conversation_id: str, user_id: str) -> dict[str, Any]:
 
 
 async def prune_agent_logs_cron_task() -> dict[str, Any]:
+    days = settings.agent_log_retention_days
+    if days <= 0:
+        logger.debug("Agent log auto-prune disabled (AGENT_LOG_RETENTION_DAYS=0); skipping")
+        return {
+            "status": "skipped",
+            "reason": "retention_disabled",
+            "deleted_rows": 0,
+            "retention_days": days,
+        }
+
     from sqlalchemy import text
 
-    days = settings.agent_log_retention_days
     async with AsyncSessionLocal() as session:
         result = await session.execute(
             text("DELETE FROM agent_logs WHERE created_at < NOW() - make_interval(days => :days)"),

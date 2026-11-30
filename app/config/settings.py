@@ -5,7 +5,7 @@ All values are loaded from environment variables or .env file.
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, computed_field
+from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -132,9 +132,19 @@ class Settings(BaseSettings):
     cache_query_ttl_seconds: int = 604800
     conversation_ttl_seconds: int = 43200
     user_pref_max_age_days: int = 30
+    # 0 = disabled (retain agent_logs permanently for reporting); otherwise 7-365 days.
     agent_log_retention_days: int = Field(
-        default=90, ge=7, le=365, alias="AGENT_LOG_RETENTION_DAYS"
+        default=0, ge=0, le=365, alias="AGENT_LOG_RETENTION_DAYS"
     )
+
+    @field_validator("agent_log_retention_days")
+    @classmethod
+    def _validate_agent_log_retention_days(cls, v: int) -> int:
+        if 0 < v < 7:
+            raise ValueError(
+                "agent_log_retention_days must be 0 (disabled) or between 7 and 365"
+            )
+        return v
     max_fresh_turns: int = 8
     max_history_ai_chars: int = 600
     # Long-Term Memory (LTM) toggle — off by default until target LTM model is finalized.
