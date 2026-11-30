@@ -357,7 +357,7 @@ async def test_dashboard_export_streams_logs_csv(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_kpi_impact_compares_active_vs_non_users_per_role_and_delta(monkeypatch):
+async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch):
     async def fake_run_one(sql, params=None):
         if "FROM branch_data" in sql:
             return Result(all=[])
@@ -365,19 +365,21 @@ async def test_kpi_impact_compares_active_vs_non_users_per_role_and_delta(monkey
             return Result(all=[
                 ("NIK001", "Budi Santoso", "BP", "bandung", "2026-11", {"Skor KPI": "92%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
                 ("NIK002", "Ani Wijaya", "BP", "bandung", "2026-11", {"Skor KPI": "80%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
-                ("NIK003", "Dedi Pratama", "BM", "medan", "2026-11", {"Skor KPI": "88%", "point": "Medan", "area": "Sumut 1", "regional": "Sumatera Utara", "pulau": "Sumatera"}),
             ])
         if "FROM user_kpi_history" in sql:
             return Result(all=[
                 ("NIK001", "Budi Santoso", "2026", "trend", "BP", "bandung", {"scores": {"OCT": "84%", "NOV": "92%"}, "avg_score": "88%"}),
                 ("NIK002", "Ani Wijaya", "2026", "trend", "BP", "bandung", {"scores": {"OCT": "78%", "NOV": "80%"}, "avg_score": "79%"}),
-                # NIK003 missing NOV in history -> should fall back to user_kpi_data 88%
-                ("NIK003", "Dedi Pratama", "2026", "trend", "BM", "medan", {"scores": {"OCT": "85%"}, "avg_score": "85%"}),
             ])
         if "FROM agent_logs" in sql:
             return Result(all=[
-                ("nik001", "budi santoso", "101_budi_fo_bandung", 12, 5),
-                ("nik003", "dedi pratama", "103_dedi_bm_medan", 4, 2),
+                # Budi: 2 greetings + 2 KPI questions -> top topic should be KPI (not greetings!)
+                ("101_budi_fo_bandung", "halo", "2026-11-10", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
+                ("101_budi_fo_bandung", "pagi", "2026-11-10", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
+                ("101_budi_fo_bandung", "cara cek kpi saya", "2026-11-11", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
+                ("101_budi_fo_bandung", "kapan insentif kpi cair", "2026-11-12", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
+                # HO user not in KPI sheet -> still listed cleanly with kpi_score=None
+                ("205_rina_ho_staff", "strategi penagihan mitra mangkir", "2026-11-12", "HO999", "Rina HO", "HO Staff", "", "", "", ""),
             ])
         raise AssertionError(sql)
 
@@ -388,10 +390,8 @@ async def test_kpi_impact_compares_active_vs_non_users_per_role_and_delta(monkey
     data = await admin.get_kpi_impact(
         month="2026-11",
         role=None,
-        pulau=None,
-        regional=None,
+        topic=None,
         search=None,
-        status="ALL",
         page=1,
         limit=25,
         refresh=False,
@@ -399,39 +399,38 @@ async def test_kpi_impact_compares_active_vs_non_users_per_role_and_delta(monkey
     )
 
     assert data["selected_month"] == "2026-11"
-    assert data["prev_month"] == "2026-10"
-    assert data["filter_options"]["months"] == ["2026-11", "2026-10"]
+    assert data["total_users"] == 2
+    assert data["summary"]["total_active_users"] == 2
+    assert data["summary"]["users_with_kpi"] == 1
+    assert data["summary"]["active_avg_kpi"] == 92.0
+    assert data["summary"]["non_user_avg_kpi"] == 80.0
 
-    s = data["summary"]
-    assert s["active_users"]["count"] == 2
-    assert s["non_users"]["count"] == 1
-    assert s["active_users"]["avg_kpi"] == 90.0  # (92 + 88) / 2
-    assert s["non_users"]["avg_kpi"] == 80.0
-    assert s["kpi_gap"] == 10.0
-    assert s["active_users"]["avg_delta"] == 5.5  # (+8 + +3) / 2
-    assert s["non_users"]["avg_delta"] == 2.0  # (80 - 78)
+    # Sorted by total_turns DESC: Budi (4) first, Rina (1) second
+    budi = data["users"][0]
+    assert budi["username"] == "NIK001"
+    assert budi["total_turns"] == 4
+    assert budi["active_days"] == 3
+    assert budi["top_topic"] == "KPI, Target & Remunerasi (Insentif / Bonus)"
+    assert budi["top_topic_count"] == 2
+    assert budi["kpi_score"] == 92.0
+    assert budi["kpi_delta"] == 8.0
 
-    bp_row = next(r for r in data["by_role"] if r["role"] == "BP")
-    assert bp_row["active_avg_kpi"] == 92.0
-    assert bp_row["non_user_avg_kpi"] == 80.0
-    assert bp_row["kpi_gap"] == 12.0
-    assert bp_row["active_avg_delta"] == 8.0
-    assert bp_row["non_user_avg_delta"] == 2.0
+    rina = data["users"][1]
+    assert rina["username"] == "HO999"
+    assert rina["kpi_score"] is None
+    assert rina["top_topic"] == "Portofolio, Penagihan (Collection) & Recovery Cabang"
 
     csv_resp = await admin.export_kpi_impact_csv(
         month="2026-11",
         role=None,
-        pulau=None,
-        regional=None,
+        topic=None,
         search=None,
-        status="ALL",
         _="ok",
     )
     chunks = []
     async for ch in csv_resp.body_iterator:
         chunks.append(ch if isinstance(ch, bytes) else ch.encode("utf-8"))
     csv_text = b"".join(chunks).decode("utf-8-sig")
-    assert "AI Trainer Status,Total Turns,Active Days" in csv_text
+    assert "Total Tanya,Active Days,Topik Sering Ditanya" in csv_text
     assert "NIK001,Budi Santoso,BP" in csv_text
-    assert "Active User" in csv_text
-    assert "Non-User" in csv_text
+    assert "KPI, Target & Remunerasi" in csv_text

@@ -1541,14 +1541,15 @@ def _extract_year_digits(raw: Any) -> str:
     return str(datetime.now(_WIB_TZ).year)
 
 
+_OFF_SCOPE_TOPIC = "Interaksi Percakapan, Sapaan & Obrolan Santai (Off-Scope)"
+
+
 async def _compute_kpi_impact_data(
     *,
     month: str | None,
     role: str | None,
-    pulau: str | None,
-    regional: str | None,
+    topic: str | None,
     search: str | None,
-    status: str = "ALL",
     page: int = 1,
     limit: int = 25,
     include_all_employees: bool = False,
@@ -1559,8 +1560,8 @@ async def _compute_kpi_impact_data(
         _load_branch_geo_lookup(),
     )
 
-    # 1. Build unified employee registry keyed by normalized username (NIK)
-    employees: dict[str, dict[str, Any]] = {}
+    # 1. Build KPI roster from active employees (user_kpi_data) + merge monthly history
+    kpi_roster: dict[str, dict[str, Any]] = {}
     name_to_usernames: dict[str, list[str]] = {}
     available_months_set: set[str] = set()
 
@@ -1582,7 +1583,7 @@ async def _compute_kpi_impact_data(
 
         full_name = _clean_na(r[1]) or uname
         emp_role = _clean_na(r[2]) or "UNKNOWN"
-        employees[ukey] = {
+        kpi_roster[ukey] = {
             "username": uname,
             "full_name": full_name,
             "role": emp_role,
@@ -1593,8 +1594,7 @@ async def _compute_kpi_impact_data(
             "current_kpi": _extract_current_kpi_score(data_dict),
             "monthly_scores": {},
             "ytd_avg": None,
-            "total_turns": 0,
-            "active_days": 0,
+            "in_active_roster": True,
         }
         norm_name = full_name.lower().strip()
         if norm_name:
@@ -1611,7 +1611,7 @@ async def _compute_kpi_impact_data(
         h_pnorm = str(r[5] or "").strip()
         h_data = r[6] if isinstance(r[6], dict) else {}
 
-        emp = employees.get(ukey)
+        emp = kpi_roster.get(ukey)
         if emp is None:
             b_geo = branch_lookup.get(h_pnorm) or {}
             reg = _clean_na(b_geo.get("regional"))
@@ -1628,10 +1628,9 @@ async def _compute_kpi_impact_data(
                 "current_kpi": None,
                 "monthly_scores": {},
                 "ytd_avg": None,
-                "total_turns": 0,
-                "active_days": 0,
+                "in_active_roster": False,
             }
-            employees[ukey] = emp
+            kpi_roster[ukey] = emp
             norm_name = full_name.lower().strip()
             if norm_name:
                 name_to_usernames.setdefault(norm_name, []).append(ukey)
@@ -1668,7 +1667,7 @@ async def _compute_kpi_impact_data(
     else:
         selected_month = month.strip() if isinstance(month, str) else "ALL"
 
-    # 2. Aggregate AI Trainer usage for the selected month (or all time)
+    # 2. Fetch real-user chat rows for selected period & aggregate per unique active user
     usage_date_sql = ""
     usage_params: dict[str, Any] = {}
     if selected_month != "ALL":
@@ -1678,200 +1677,189 @@ async def _compute_kpi_impact_data(
         usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
         usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
 
-    usage_res = await _run_one(
+    logs_res = await _run_one(
         f"""
         SELECT
-            LOWER(TRIM(COALESCE(username, ''))) AS uname,
-            LOWER(TRIM(COALESCE(full_name, ''))) AS fname,
-            COALESCE(conversation_id, '') AS sid,
-            COUNT(*) AS turns,
-            COUNT(DISTINCT DATE(created_at AT TIME ZONE 'Asia/Jakarta')) AS active_days
+            COALESCE(NULLIF(TRIM(conversation_id), ''), 'Unknown') AS sid,
+            COALESCE(query, '') AS query,
+            DATE(created_at AT TIME ZONE 'Asia/Jakarta') AS chat_day,
+            username, full_name, position, point, area, regional, pulau
         FROM agent_logs
         WHERE {_CHAT_WHERE}
           AND ({_REAL_USER_EXPR})
           {usage_date_sql}
-        GROUP BY 1, 2, 3
+        ORDER BY created_at DESC, id DESC
         """,
         usage_params or None,
     )
 
     unique_name_lookup = {k: v[0] for k, v in name_to_usernames.items() if len(set(v)) == 1}
-    matched_usage_users: set[str] = set()
-    unmatched_usage_turns = 0
+    active_users_map: dict[str, dict[str, Any]] = {}
+    matched_roster_keys: set[str] = set()
 
-    for ur in usage_res.fetchall():
-        uname_l = str(ur[0] or "").strip()
-        fname_l = str(ur[1] or "").strip()
-        sid = str(ur[2] or "").strip()
-        turns = int(ur[3] or 0)
-        act_days = int(ur[4] or 0)
+    for r in logs_res.fetchall():
+        sid = str(r[0] or "Unknown")
+        raw_query = str(r[1] or "").strip()
+        chat_day = str(r[2] or "")
+        geo = _resolve_row_user_geo(sid, r[3], r[4], r[5], r[6], r[7], r[8], r[9], branch_lookup)
 
-        target_key: str | None = None
-        if uname_l and uname_l in employees:
-            target_key = uname_l
-        elif fname_l and fname_l in unique_name_lookup:
-            target_key = unique_name_lookup[fname_l]
-        elif sid:
-            parsed_name = _parse_session_id_meta(sid).get("full_name", "").lower().strip()
-            if parsed_name and parsed_name in unique_name_lookup:
-                target_key = unique_name_lookup[parsed_name]
-
-        if target_key is not None:
-            emp = employees[target_key]
-            emp["total_turns"] += turns
-            emp["active_days"] += act_days
-            matched_usage_users.add(target_key)
+        # Match same user_key identity as Active Users tab
+        raw_id = sid.split("_", 1)[0] if "_" in sid else sid
+        if raw_id.isdigit():
+            user_key = f"id:{raw_id}"
+        elif geo["username"]:
+            user_key = f"u:{geo['username'].lower()}"
         else:
-            unmatched_usage_turns += turns
+            user_key = f"s:{sid}"
 
-    # 3. Resolve KPI score & Before-After delta per employee
+        entry = active_users_map.get(user_key)
+        if entry is None:
+            entry = {
+                "user_key": user_key,
+                "session_id": sid,
+                "username": geo["username"],
+                "full_name": geo["full_name"] or f"User #{raw_id}",
+                "role": geo["position"] or "",
+                "point": geo["point"],
+                "area": geo["area"],
+                "regional": geo["regional"],
+                "pulau": geo["pulau"],
+                "total_turns": 0,
+                "active_days_set": set(),
+                "topic_counts": {},
+                "roster_key": None,
+            }
+            active_users_map[user_key] = entry
+        else:
+            if not entry["username"] and geo["username"]:
+                entry["username"] = geo["username"]
+            if not entry["point"] and geo["point"]:
+                entry["point"] = geo["point"]
+            if not entry["area"] and geo["area"]:
+                entry["area"] = geo["area"]
+            if not entry["regional"] and geo["regional"]:
+                entry["regional"] = geo["regional"]
+            if not entry["pulau"] and geo["pulau"]:
+                entry["pulau"] = geo["pulau"]
+            if not entry["role"] and geo["position"]:
+                entry["role"] = geo["position"]
+
+        entry["total_turns"] += 1
+        if chat_day:
+            entry["active_days_set"].add(chat_day)
+
+        cat = classify_query(raw_query)["category"]
+        entry["topic_counts"][cat] = entry["topic_counts"].get(cat, 0) + 1
+
+        if entry["roster_key"] is None:
+            uname_l = entry["username"].lower().strip()
+            fname_l = entry["full_name"].lower().strip()
+            if uname_l and uname_l in kpi_roster:
+                entry["roster_key"] = uname_l
+            elif fname_l and fname_l in unique_name_lookup:
+                entry["roster_key"] = unique_name_lookup[fname_l]
+
+    # 3. Helper to resolve KPI score & MoM trend for any roster employee
     prev_month = _prev_month_str(selected_month) if selected_month != "ALL" else None
     latest_month = available_months[0] if available_months else None
 
-    f_role = role.strip() if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL" else None
-    f_pulau = pulau.strip() if isinstance(pulau, str) and pulau.strip() and pulau.strip().upper() != "ALL" else None
-    f_regional = regional.strip() if isinstance(regional, str) and regional.strip() and regional.strip().upper() != "ALL" else None
-    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
-    f_status = (status or "ALL").strip().upper() if isinstance(status, str) else "ALL"
-
-    role_set: set[str] = set()
-    pulau_set: set[str] = set()
-    regional_set: set[str] = set()
-
-    cohort_rows: list[dict[str, Any]] = []
-    for emp in employees.values():
-        emp_role = emp["role"] or "UNKNOWN"
-        emp_pulau = emp["pulau"] or "Lainnya"
-        emp_regional = emp["regional"] or "Lainnya"
-
-        if emp_role != "UNKNOWN":
-            role_set.add(emp_role)
-        pulau_set.add(emp_pulau)
-        regional_set.add(emp_regional)
-
-        if f_role and emp_role != f_role:
-            continue
-        if f_pulau and emp_pulau != f_pulau:
-            continue
-        if f_regional and emp_regional != f_regional:
-            continue
-
+    def _resolve_kpi(emp: dict[str, Any] | None) -> tuple[float | None, float | None, float | None]:
+        if emp is None:
+            return None, None, None
         m_scores: dict[str, float] = emp["monthly_scores"]
-        kpi_score: float | None = None
-        prev_score: float | None = None
-
         if selected_month == "ALL":
             if emp["ytd_avg"] is not None:
-                kpi_score = emp["ytd_avg"]
+                score = emp["ytd_avg"]
             elif m_scores:
-                kpi_score = sum(m_scores.values()) / len(m_scores)
+                score = sum(m_scores.values()) / len(m_scores)
             else:
-                kpi_score = emp["current_kpi"]
+                score = emp["current_kpi"]
 
             if len(m_scores) >= 2:
                 sorted_ms = sorted(m_scores.items())
-                prev_score = sorted_ms[0][1]
-                latest_score = sorted_ms[-1][1]
-                kpi_delta = round(latest_score - prev_score, 2)
+                prev_s = sorted_ms[-2][1]
+                last_s = sorted_ms[-1][1]
+                delta = round(last_s - prev_s, 2)
             else:
-                kpi_delta = None
-        else:
-            kpi_score = m_scores.get(selected_month)
-            if kpi_score is None and selected_month == latest_month:
-                kpi_score = emp["current_kpi"]
-            if prev_month:
-                prev_score = m_scores.get(prev_month)
-            kpi_delta = (
-                round(kpi_score - prev_score, 2)
-                if (kpi_score is not None and prev_score is not None)
-                else None
-            )
+                prev_s = None
+                delta = None
+            return (round(score, 2) if score is not None else None), (round(prev_s, 2) if prev_s is not None else None), delta
 
-        cohort_rows.append({
-            "username": emp["username"],
-            "full_name": emp["full_name"],
-            "role": emp_role,
-            "point": emp["point"],
-            "area": emp["area"],
-            "regional": emp_regional if emp["regional"] else "",
-            "pulau": emp_pulau if emp["pulau"] else "",
-            "is_active": emp["total_turns"] > 0,
-            "total_turns": emp["total_turns"],
-            "active_days": emp["active_days"],
-            "kpi_score": round(kpi_score, 2) if kpi_score is not None else None,
-            "prev_kpi_score": round(prev_score, 2) if prev_score is not None else None,
+        score = m_scores.get(selected_month)
+        if score is None and selected_month == latest_month:
+            score = emp["current_kpi"]
+        prev_s = m_scores.get(prev_month) if prev_month else None
+        delta = round(score - prev_s, 2) if (score is not None and prev_s is not None) else None
+        return (round(score, 2) if score is not None else None), (round(prev_s, 2) if prev_s is not None else None), delta
+
+    # 4. Build simplified per-active-user rows with Top Topic & KPI
+    f_role = role.strip() if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL" else None
+    f_topic = topic.strip() if isinstance(topic, str) and topic.strip() and topic.strip().upper() != "ALL" else None
+    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
+
+    role_set: set[str] = set()
+    topic_set: set[str] = set()
+    all_user_rows: list[dict[str, Any]] = []
+
+    for entry in active_users_map.values():
+        rkey = entry["roster_key"]
+        emp = kpi_roster.get(rkey) if rkey else None
+        if rkey:
+            matched_roster_keys.add(rkey)
+
+        # Pick top substantive topic (avoid Off-Scope/Greeting unless it's the only topic)
+        t_counts: dict[str, int] = entry["topic_counts"]
+        substantive = [(t, c) for t, c in t_counts.items() if t != _OFF_SCOPE_TOPIC]
+        if substantive:
+            ranked_topics = sorted(substantive, key=lambda x: x[1], reverse=True)
+        else:
+            ranked_topics = sorted(t_counts.items(), key=lambda x: x[1], reverse=True)
+
+        top_topic_name = ranked_topics[0][0] if ranked_topics else _OFF_SCOPE_TOPIC
+        top_topic_count = ranked_topics[0][1] if ranked_topics else 0
+        second_topic_name = ranked_topics[1][0] if len(ranked_topics) > 1 else None
+        second_topic_count = ranked_topics[1][1] if len(ranked_topics) > 1 else 0
+
+        kpi_score, prev_kpi_score, kpi_delta = _resolve_kpi(emp)
+        final_role = (emp["role"] if emp and emp["role"] != "UNKNOWN" else "") or entry["role"] or "Field Staff"
+        final_username = (emp["username"] if emp else "") or entry["username"]
+        final_name = (emp["full_name"] if emp else "") or entry["full_name"]
+        final_point = (emp["point"] if emp and emp["point"] else "") or entry["point"]
+        final_area = (emp["area"] if emp and emp["area"] else "") or entry["area"]
+        final_regional = (emp["regional"] if emp and emp["regional"] else "") or entry["regional"]
+        final_pulau = (emp["pulau"] if emp and emp["pulau"] else "") or entry["pulau"]
+
+        role_set.add(final_role)
+        topic_set.add(top_topic_name)
+
+        all_user_rows.append({
+            "username": final_username,
+            "full_name": final_name,
+            "role": final_role,
+            "point": final_point,
+            "area": final_area,
+            "regional": final_regional,
+            "pulau": final_pulau,
+            "total_turns": entry["total_turns"],
+            "active_days": len(entry["active_days_set"]),
+            "top_topic": top_topic_name,
+            "top_topic_count": top_topic_count,
+            "second_topic": second_topic_name,
+            "second_topic_count": second_topic_count,
+            "kpi_score": kpi_score,
+            "prev_kpi_score": prev_kpi_score,
             "kpi_delta": kpi_delta,
         })
 
-    # 4. Aggregate Active vs Non-User summary & Per-Role comparison
-    def _avg(vals: list[float]) -> float | None:
-        return round(sum(vals) / len(vals), 2) if vals else None
-
-    active_list = [r for r in cohort_rows if r["is_active"]]
-    non_list = [r for r in cohort_rows if not r["is_active"]]
-
-    active_kpis = [r["kpi_score"] for r in active_list if r["kpi_score"] is not None]
-    non_kpis = [r["kpi_score"] for r in non_list if r["kpi_score"] is not None]
-    active_deltas = [r["kpi_delta"] for r in active_list if r["kpi_delta"] is not None]
-    non_deltas = [r["kpi_delta"] for r in non_list if r["kpi_delta"] is not None]
-
-    active_avg_kpi = _avg(active_kpis)
-    non_avg_kpi = _avg(non_kpis)
-    active_avg_delta = _avg(active_deltas)
-    non_avg_delta = _avg(non_deltas)
-
-    kpi_gap = (
-        round(active_avg_kpi - non_avg_kpi, 2)
-        if (active_avg_kpi is not None and non_avg_kpi is not None)
-        else None
-    )
-    delta_gap = (
-        round(active_avg_delta - non_avg_delta, 2)
-        if (active_avg_delta is not None and non_avg_delta is not None)
-        else None
-    )
-
-    by_role_map: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for row in cohort_rows:
-        bucket = by_role_map.setdefault(row["role"], {"active": [], "non": []})
-        if row["is_active"]:
-            bucket["active"].append(row)
-        else:
-            bucket["non"].append(row)
-
-    by_role: list[dict[str, Any]] = []
-    for r_name, b in by_role_map.items():
-        a_rows = b["active"]
-        n_rows = b["non"]
-        tot_r = len(a_rows) + len(n_rows)
-        a_kpi = _avg([x["kpi_score"] for x in a_rows if x["kpi_score"] is not None])
-        n_kpi = _avg([x["kpi_score"] for x in n_rows if x["kpi_score"] is not None])
-        a_del = _avg([x["kpi_delta"] for x in a_rows if x["kpi_delta"] is not None])
-        n_del = _avg([x["kpi_delta"] for x in n_rows if x["kpi_delta"] is not None])
-        by_role.append({
-            "role": r_name,
-            "total_employees": tot_r,
-            "active_count": len(a_rows),
-            "non_user_count": len(n_rows),
-            "adoption_pct": round((len(a_rows) / tot_r * 100.0), 1) if tot_r > 0 else 0.0,
-            "active_avg_kpi": a_kpi,
-            "non_user_avg_kpi": n_kpi,
-            "kpi_gap": round(a_kpi - n_kpi, 2) if (a_kpi is not None and n_kpi is not None) else None,
-            "active_avg_delta": a_del,
-            "non_user_avg_delta": n_del,
-            "delta_gap": round(a_del - n_del, 2) if (a_del is not None and n_del is not None) else None,
-        })
-    by_role.sort(key=lambda x: (x["active_count"], x["total_employees"]), reverse=True)
-
-    # 5. Employee detail table filtering & pagination
-    table_rows = cohort_rows
-    if f_status == "ACTIVE":
-        table_rows = [r for r in table_rows if r["is_active"]]
-    elif f_status == "NON_USER":
-        table_rows = [r for r in table_rows if not r["is_active"]]
+    # Apply filters
+    filtered_rows = all_user_rows
+    if f_role:
+        filtered_rows = [r for r in filtered_rows if r["role"] == f_role]
+    if f_topic:
+        filtered_rows = [r for r in filtered_rows if r["top_topic"] == f_topic]
     if f_search:
-        table_rows = [
-            r for r in table_rows
+        filtered_rows = [
+            r for r in filtered_rows
             if (
                 f_search in r["username"].lower()
                 or f_search in r["full_name"].lower()
@@ -1879,73 +1867,80 @@ async def _compute_kpi_impact_data(
                 or f_search in r["area"].lower()
                 or f_search in r["regional"].lower()
                 or f_search in r["role"].lower()
+                or f_search in r["top_topic"].lower()
             )
         ]
 
-    table_rows.sort(
+    # Sort by most questions asked, then KPI score
+    filtered_rows.sort(
         key=lambda r: (
-            1 if r["is_active"] else 0,
             r["total_turns"],
+            r["active_days"],
             r["kpi_score"] if r["kpi_score"] is not None else -1.0,
         ),
         reverse=True,
     )
 
-    total_filtered = len(table_rows)
+    # Lightweight Non-User avg KPI reference (from active user_kpi_data employees only)
+    non_user_kpis: list[float] = []
+    for ukey, emp in kpi_roster.items():
+        if not emp.get("in_active_roster") or ukey in matched_roster_keys:
+            continue
+        if f_role and emp["role"] != f_role:
+            continue
+        score, _, _ = _resolve_kpi(emp)
+        if score is not None:
+            non_user_kpis.append(score)
+
+    active_kpis = [r["kpi_score"] for r in filtered_rows if r["kpi_score"] is not None]
+    active_avg_kpi = round(sum(active_kpis) / len(active_kpis), 2) if active_kpis else None
+    non_user_avg_kpi = round(sum(non_user_kpis) / len(non_user_kpis), 2) if non_user_kpis else None
+
+    # Most common top topic across filtered active users
+    topic_user_counts: dict[str, int] = {}
+    for r in filtered_rows:
+        topic_user_counts[r["top_topic"]] = topic_user_counts.get(r["top_topic"], 0) + 1
+    top_overall = sorted(topic_user_counts.items(), key=lambda x: x[1], reverse=True)
+
+    total_filtered = len(filtered_rows)
     if include_all_employees:
-        page_rows = table_rows
+        page_rows = filtered_rows
     else:
         start_i = (page - 1) * limit
-        page_rows = table_rows[start_i : start_i + limit]
+        page_rows = filtered_rows[start_i : start_i + limit]
 
-    total_cohort = len(cohort_rows)
     return {
         "selected_month": selected_month,
         "prev_month": prev_month,
         "summary": {
-            "total_employees": total_cohort,
-            "adoption_pct": round((len(active_list) / total_cohort * 100.0), 1) if total_cohort > 0 else 0.0,
-            "active_users": {
-                "count": len(active_list),
-                "with_kpi_count": len(active_kpis),
-                "avg_kpi": active_avg_kpi,
-                "avg_delta": active_avg_delta,
-                "avg_turns": round(sum(r["total_turns"] for r in active_list) / len(active_list), 1) if active_list else 0.0,
-                "avg_active_days": round(sum(r["active_days"] for r in active_list) / len(active_list), 1) if active_list else 0.0,
-            },
-            "non_users": {
-                "count": len(non_list),
-                "with_kpi_count": len(non_kpis),
-                "avg_kpi": non_avg_kpi,
-                "avg_delta": non_avg_delta,
-            },
-            "kpi_gap": kpi_gap,
-            "delta_gap": delta_gap,
-            "matched_users_total": len(matched_usage_users),
-            "unmatched_usage_turns": unmatched_usage_turns,
+            "total_active_users": total_filtered,
+            "users_with_kpi": len(active_kpis),
+            "avg_turns": round(sum(r["total_turns"] for r in filtered_rows) / total_filtered, 1) if total_filtered > 0 else 0.0,
+            "active_avg_kpi": active_avg_kpi,
+            "non_user_avg_kpi": non_user_avg_kpi,
+            "top_topic": {
+                "name": top_overall[0][0],
+                "user_count": top_overall[0][1],
+            } if top_overall else None,
         },
-        "by_role": by_role,
-        "employees": page_rows,
-        "total_employees_filtered": total_filtered,
+        "users": page_rows,
+        "total_users": total_filtered,
         "page": page,
         "limit": limit,
         "filter_options": {
             "months": available_months,
             "roles": sorted(role_set),
-            "pulau": sorted(pulau_set),
-            "regional": sorted(regional_set),
+            "topics": sorted(topic_set),
         },
     }
 
 
-@router.get("/logs/kpi-impact", summary="Compare KPI performance of Active AI Trainer users vs Non-Users per Role")
+@router.get("/logs/kpi-impact", summary="List active AI Trainer users with question counts, top topic, and KPI")
 async def get_kpi_impact(
-    month: str | None = Query(default="ALL", description="YYYY-MM for monthly comparison, LATEST, or ALL for YTD"),
+    month: str | None = Query(default="ALL", description="YYYY-MM for monthly snapshot, LATEST, or ALL for YTD"),
     role: str | None = Query(default=None),
-    pulau: str | None = Query(default=None),
-    regional: str | None = Query(default=None),
+    topic: str | None = Query(default=None),
     search: str | None = Query(default=None),
-    status: str = Query(default="ALL"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=25, ge=1, le=100),
     refresh: bool = Query(default=False),
@@ -1956,15 +1951,13 @@ async def get_kpi_impact(
         "|".join([
             str(month or "ALL"),
             str(role or "ALL"),
-            str(pulau or "ALL"),
-            str(regional or "ALL"),
+            str(topic or "ALL"),
             str(search or ""),
-            str(status or "ALL").upper(),
             str(page),
             str(limit),
         ]).encode()
     ).hexdigest()[:16]
-    cache_key = f"cag:admin:kpi_impact:v1:{sig}"
+    cache_key = f"cag:admin:kpi_impact:v2:{sig}"
     if not bypass_cache:
         cached = await _get_cached_logs_response(cache_key)
         if cached is not None:
@@ -1973,10 +1966,8 @@ async def get_kpi_impact(
     payload = await _compute_kpi_impact_data(
         month=month,
         role=role,
-        pulau=pulau,
-        regional=regional,
+        topic=topic,
         search=search,
-        status=status,
         page=page,
         limit=limit,
         include_all_employees=False,
@@ -1985,23 +1976,19 @@ async def get_kpi_impact(
     return payload
 
 
-@router.get("/logs/kpi-impact/export", summary="Export KPI Impact (Active Users vs Non-Users) as CSV")
+@router.get("/logs/kpi-impact/export", summary="Export Active Users + Top Topic + KPI list as CSV")
 async def export_kpi_impact_csv(
     month: str | None = Query(default="ALL"),
     role: str | None = Query(default=None),
-    pulau: str | None = Query(default=None),
-    regional: str | None = Query(default=None),
+    topic: str | None = Query(default=None),
     search: str | None = Query(default=None),
-    status: str = Query(default="ALL"),
     _=Depends(verify_api_key),
 ):
     data = await _compute_kpi_impact_data(
         month=month,
         role=role,
-        pulau=pulau,
-        regional=regional,
+        topic=topic,
         search=search,
-        status=status,
         include_all_employees=True,
     )
     today_str = datetime.now(_WIB_TZ).strftime("%Y-%m-%d")
@@ -2019,29 +2006,31 @@ async def export_kpi_impact_csv(
         "Area",
         "Regional",
         "Pulau",
-        "AI Trainer Status",
-        "Total Turns",
+        "Total Tanya",
         "Active Days",
+        "Topik Sering Ditanya",
+        "Frekuensi Topik",
+        "KPI Score (%)",
         "Prev KPI Score (%)",
-        "Current KPI Score (%)",
-        "Delta KPI (pts)",
+        "Tren KPI (pts)",
     ])
-    for emp in data["employees"]:
+    for u in data["users"]:
         writer.writerow([
             data["selected_month"],
-            emp["username"],
-            emp["full_name"],
-            emp["role"],
-            emp["point"],
-            emp["area"],
-            emp["regional"],
-            emp["pulau"],
-            "Active User" if emp["is_active"] else "Non-User",
-            emp["total_turns"],
-            emp["active_days"],
-            "" if emp["prev_kpi_score"] is None else f"{emp['prev_kpi_score']:.2f}",
-            "" if emp["kpi_score"] is None else f"{emp['kpi_score']:.2f}",
-            "" if emp["kpi_delta"] is None else f"{emp['kpi_delta']:+.2f}",
+            u["username"],
+            u["full_name"],
+            u["role"],
+            u["point"],
+            u["area"],
+            u["regional"],
+            u["pulau"],
+            u["total_turns"],
+            u["active_days"],
+            u["top_topic"],
+            u["top_topic_count"],
+            "" if u["kpi_score"] is None else f"{u['kpi_score']:.2f}",
+            "" if u["prev_kpi_score"] is None else f"{u['prev_kpi_score']:.2f}",
+            "" if u["kpi_delta"] is None else f"{u['kpi_delta']:+.2f}",
         ])
     csv_bytes = buf.getvalue().encode("utf-8")
     return StreamingResponse(
