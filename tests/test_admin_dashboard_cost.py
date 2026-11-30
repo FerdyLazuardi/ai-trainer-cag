@@ -206,3 +206,151 @@ async def test_dashboard_logs_uses_redis_cache_and_honors_refresh(monkeypatch):
     assert db_called
     assert fresh["kpis"]["total_queries"] == 5
     assert set_calls == ["cag:admin:logs:v1:50:2026-11-01:2026-11-30"]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_sessions_paginates_and_counts_unique_users(monkeypatch):
+    async def fake_run_one(sql, params=None):
+        if "FROM branch_data" in sql:
+            return Result(all=[])
+        if "SELECT COUNT(*) FROM user_kpi_data" in sql:
+            return Result(scalar=100)
+        if "WITH filtered AS" in sql:
+            assert params["limit"] == 25
+            assert params["offset"] == 0
+            return Result(all=[
+                (
+                    "101_budi_fo_bandung",
+                    4,
+                    "2026-11-30 09:00:00+07:00",
+                    "NIK001",
+                    "Budi Santoso",
+                    "BP",
+                    "Bandung",
+                    "Area Jabar",
+                    "Regional Jawa Barat",
+                    "Jawa",
+                    12,
+                    9,
+                ),
+            ])
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(admin, "_run_one", fake_run_one)
+    monkeypatch.setattr(admin, "_get_cached_logs_response", lambda key: _async_return(None))
+    monkeypatch.setattr(admin, "_set_cached_logs_response", lambda key, payload: _async_return(None))
+
+    data = await admin.get_dashboard_sessions(
+        date_from="2026-11-01",
+        date_to="2026-11-30",
+        account_type="REAL",
+        search=None,
+        page=1,
+        limit=25,
+        refresh=False,
+        _="ok",
+    )
+
+    assert data["total_sessions"] == 12
+    assert data["unique_users_count"] == 9
+    assert data["total_headcount"] == 100
+    assert len(data["sessions"]) == 1
+    assert data["sessions"][0]["session_id"] == "101_budi_fo_bandung"
+    assert data["sessions"][0]["turns_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_dashboard_classification_aggregates_server_side(monkeypatch):
+    async def fake_run_one(sql, params=None):
+        if "FROM branch_data" in sql:
+            return Result(all=[])
+        if "SELECT conversation_id, query" in sql:
+            return Result(all=[
+                ("101_budi_fo_bandung", "cara cek kpi saya bulan ini", "NIK001", "Budi", "BP", "Bandung", "Area Jabar", "Regional Jawa Barat", "Jawa"),
+                ("102_siti_bm_medan", "cara turunin par dan npl", "NIK002", "Siti", "BM", "Medan", "Area Sumut", "Regional Sumatera Utara", "Sumatera"),
+            ])
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(admin, "_run_one", fake_run_one)
+    monkeypatch.setattr(admin, "_get_cached_logs_response", lambda key: _async_return(None))
+    monkeypatch.setattr(admin, "_set_cached_logs_response", lambda key, payload: _async_return(None))
+
+    data = await admin.get_dashboard_classification(
+        date_from=None,
+        date_to=None,
+        account_type="REAL",
+        pulau=None,
+        regional=None,
+        area=None,
+        point=None,
+        position=None,
+        search=None,
+        refresh=False,
+        _="ok",
+    )
+
+    assert data["total"] == 2
+    assert data["unique_islands_count"] == 2
+    assert set(data["filter_options"]["pulau"]) == {"Jawa", "Sumatera"}
+    assert sum(c["count"] for c in data["categories"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_dashboard_export_streams_logs_csv(monkeypatch):
+    call_count = 0
+
+    async def fake_run_one(sql, params=None):
+        nonlocal call_count
+        if "FROM branch_data" in sql:
+            return Result(all=[])
+        if "SELECT created_at, id, intent, latency_ms, query, answer" in sql:
+            call_count += 1
+            if call_count == 1:
+                return Result(all=[
+                    (
+                        "2026-11-30 10:00:00+07:00",
+                        42,
+                        "KNOWLEDGE",
+                        1200.0,
+                        "apa itu par?",
+                        "PAR adalah...",
+                        "101_budi_fo_bandung",
+                        500,
+                        0.001,
+                        "NIK001",
+                        "Budi",
+                        "BP",
+                        "Bandung",
+                        "Area Jabar",
+                        "Regional Jawa Barat",
+                        "Jawa",
+                    ),
+                ])
+            return Result(all=[])
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(admin, "_run_one", fake_run_one)
+
+    resp = await admin.export_dashboard_csv(
+        scope="logs",
+        date_from=None,
+        date_to=None,
+        intent=None,
+        search=None,
+        account_type="REAL",
+        pulau=None,
+        regional=None,
+        area=None,
+        point=None,
+        position=None,
+        usd_to_idr=16500.0,
+        _="ok",
+    )
+
+    chunks = []
+    async for chunk in resp.body_iterator:
+        chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+    csv_text = b"".join(chunks).decode("utf-8-sig")
+    assert "Timestamp,User ID,NIK / Username" in csv_text
+    assert "apa itu par?" in csv_text
+    assert "Budi" in csv_text

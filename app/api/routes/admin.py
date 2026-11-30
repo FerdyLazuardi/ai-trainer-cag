@@ -1,3 +1,6 @@
+import csv
+import hashlib
+import io
 import json
 import asyncio
 import base64
@@ -7,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from fastapi.responses import StreamingResponse
 from fastapi.security.api_key import APIKeyHeader
 from sqlalchemy import text
 
@@ -231,27 +235,132 @@ async def _set_cached_logs_response(cache_key: str, payload: Dict[str, Any]) -> 
         pass
 
 
+_CHAT_WHERE = "(endpoint != 'cache_lookup' OR endpoint IS NULL)"
+_REAL_USER_EXPR = (
+    "CASE WHEN conversation_id ~ '^[0-9]+(_|$)' "
+    "THEN CAST(split_part(conversation_id, '_', 1) AS BIGINT) > 20 "
+    "ELSE FALSE END"
+)
+
+_CONSOLIDATED_DOMAINS = [
+    "KPI, Target & Remunerasi (Insentif / Bonus)",
+    "Portofolio, Penagihan (Collection) & Recovery Cabang",
+    "Produk Pembiayaan, Proses Bisnis & Akuisisi Lapangan",
+    "Kepemimpinan Cabang & Manajemen Tim (Leadership BM & AM)",
+    "Sistem, Aplikasi Lapangan & Helpdesk (PST / Amartha Care)",
+    "LMS, Pelatihan & Materi Pembelajaran",
+    "HR, Karir, Benefit & Regulasi Kepegawaian",
+    "Kepatuhan, Mitigasi Fraud & Perlindungan Nasabah (Client Protection)",
+    "Simulasi Interaktif & Roleplay Lapangan (Sales & Penagihan)",
+    "Budaya Perusahaan, Profil Organisasi & Personel Lapangan",
+    "Interaksi Percakapan, Sapaan & Obrolan Santai (Off-Scope)",
+]
+
+_DOMAIN_SUBTOPICS_HINT: dict[str, str] = {
+    "KPI, Target & Remunerasi (Insentif / Bonus)": "Pengecekan Skor, Syarat & Jadwal Pencairan Insentif, Parameter Bobot, Metrik Loan Paid & Dashboard Ranking",
+    "Portofolio, Penagihan (Collection) & Recovery Cabang": "Penurunan PAR/NPL, Teknik Negosiasi Mitra Mangkir/Kabur, Flow Rate, DPD, WOB, RR & Sistem Tanggung Renteng",
+    "Produk Pembiayaan, Proses Bisnis & Akuisisi Lapangan": "Modal Usaha vs GL, Prosedur UK/KL, NTB, ETB/Renewal, Pelunasan Dini (Peldin), AmarthaFin & Pelayanan Majelis",
+    "Kepemimpinan Cabang & Manajemen Tim (Leadership BM & AM)": "Briefing Pagi, Penanganan BP Mangkir, Kepemimpinan Situasional, Pemetaan R1-R4 & Revamping Wilayah",
+    "Sistem, Aplikasi Lapangan & Helpdesk (PST / Amartha Care)": "Alur Eskalasi Insiden PST, Troubleshooting Aplikasi BP, Input VA/Setoran & Berkas Onboarding Cabang",
+    "LMS, Pelatihan & Materi Pembelajaran": "Presensi Kehadiran Pelatihan, Kuis/Post-Test, Akses Modul Amarthapedia & Troubleshooting Video Materi",
+    "HR, Karir, Benefit & Regulasi Kepegawaian": "Kompensasi, Reimburse Bensin/Tol, Benefit Melahirkan, Lembur Sabtu, Hak Cuti & Promosi Assesment BM/AM",
+    "Kepatuhan, Mitigasi Fraud & Perlindungan Nasabah (Client Protection)": "Mitigasi Fraud Lapangan, Fraud Joki, Pelaporan Fraud, Perlindungan Nasabah & Kode Etik",
+    "Simulasi Interaktif & Roleplay Lapangan (Sales & Penagihan)": "Roleplay Pitching Sales Mitra, Penanganan Keberatan Pinjaman & Latihan Negosiasi Penagihan",
+    "Budaya Perusahaan, Profil Organisasi & Personel Lapangan": "Internalisasi Nilai Budaya, Yel-Yel Amartha, Profil Pendiri, CEO & Struktur Organisasi",
+    "Interaksi Percakapan, Sapaan & Obrolan Santai (Off-Scope)": "Sapaan (Greeting), Tanggapan Singkat Pengguna, Konfirmasi & Obrolan Santai di Luar Konteks",
+}
+
+
+def _clean_na(val: Any) -> str:
+    s = str(val).strip() if val else ""
+    return "" if s.lower() in ("n/a", "na", "none", "null", "-") else s
+
+
+def _build_date_filter(
+    date_from: str | None,
+    date_to: str | None,
+) -> tuple[str | None, str | None, str, dict[str, Any]]:
+    norm_from = date_from.strip() if isinstance(date_from, str) and date_from.strip() else None
+    norm_to = date_to.strip() if isinstance(date_to, str) and date_to.strip() else None
+    start_dt, _ = _parse_date_bound(norm_from, is_end=False)
+    end_dt, end_exclusive = _parse_date_bound(norm_to, is_end=True)
+
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if start_dt is not None:
+        clauses.append("AND created_at >= :date_from")
+        params["date_from"] = start_dt
+    if end_dt is not None:
+        op = "<" if end_exclusive else "<="
+        clauses.append(f"AND created_at {op} :date_to")
+        params["date_to"] = end_dt
+    return norm_from, norm_to, " ".join(clauses), params
+
+
+def _account_type_clause(account_type: str | None) -> tuple[str, str]:
+    norm = (account_type or "REAL").strip().upper() if isinstance(account_type, str) else "REAL"
+    if norm == "REAL":
+        return "REAL", f"AND ({_REAL_USER_EXPR})"
+    if norm == "TESTING":
+        return "TESTING", f"AND NOT ({_REAL_USER_EXPR})"
+    return "ALL", ""
+
+
+def _build_log_search_filter(
+    intent: str | None,
+    search: str | None,
+) -> tuple[str | None, str | None, str, dict[str, Any]]:
+    norm_intent = intent.strip() if isinstance(intent, str) and intent.strip() and intent.strip().upper() != "ALL" else None
+    norm_search = search.strip() if isinstance(search, str) and search.strip() else None
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if norm_intent:
+        clauses.append("AND intent = :intent_filter")
+        params["intent_filter"] = norm_intent
+    if norm_search:
+        clauses.append(
+            "AND ("
+            "query ILIKE :search_pat "
+            "OR COALESCE(username, '') ILIKE :search_pat "
+            "OR COALESCE(full_name, '') ILIKE :search_pat "
+            "OR COALESCE(position, '') ILIKE :search_pat "
+            "OR COALESCE(point, '') ILIKE :search_pat "
+            "OR COALESCE(area, '') ILIKE :search_pat "
+            "OR COALESCE(regional, '') ILIKE :search_pat "
+            "OR COALESCE(pulau, '') ILIKE :search_pat "
+            "OR COALESCE(conversation_id, '') ILIKE :search_pat"
+            ")"
+        )
+        params["search_pat"] = f"%{norm_search}%"
+    return norm_intent, norm_search, " ".join(clauses), params
+
+
 @router.get("/logs", summary="Get aggregated logs for Dashboard")
 async def get_dashboard_logs(
     limit: int = Query(default=100, ge=1, le=500),
     cursor: str | None = Query(default=None, description="Opaque pagination cursor from a prior response's next_cursor"),
     date_from: str | None = Query(default=None, description="Inclusive start date (YYYY-MM-DD in WIB or ISO-8601 datetime)"),
     date_to: str | None = Query(default=None, description="Inclusive end date (YYYY-MM-DD in WIB or ISO-8601 datetime)"),
+    intent: str | None = Query(default=None, description="Optional intent filter (e.g. KNOWLEDGE, COACHING, ALL)"),
+    search: str | None = Query(default=None, description="Optional case-insensitive search across query, user, and geo"),
     refresh: bool = Query(default=False, description="Bypass short Redis summary cache"),
     _=Depends(verify_api_key),
 ) -> Dict[str, Any]:
     cursor_str = cursor if isinstance(cursor, str) and cursor.strip() else None
-    norm_from = date_from.strip() if isinstance(date_from, str) and date_from.strip() else None
-    norm_to = date_to.strip() if isinstance(date_to, str) and date_to.strip() else None
     bypass_cache = refresh if isinstance(refresh, bool) else False
 
     decoded = _decode_cursor(cursor_str) if cursor_str else None
-    start_dt, _ = _parse_date_bound(norm_from, is_end=False)
-    end_dt, end_exclusive = _parse_date_bound(norm_to, is_end=True)
+    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
+    norm_intent, norm_search, table_filter_where, table_filter_params = _build_log_search_filter(intent, search)
 
     cache_key: str | None = None
     if not decoded:
-        cache_key = f"cag:admin:logs:v1:{limit}:{norm_from or 'all'}:{norm_to or 'all'}"
+        base_key = f"cag:admin:logs:v1:{limit}:{norm_from or 'all'}:{norm_to or 'all'}"
+        if norm_intent or norm_search:
+            extra_sig = hashlib.sha1(f"{norm_intent or ''}|{norm_search or ''}".encode()).hexdigest()[:12]
+            cache_key = f"{base_key}:f:{extra_sig}"
+        else:
+            cache_key = base_key
         if not bypass_cache:
             cached_payload = await _get_cached_logs_response(cache_key)
             if cached_payload is not None:
@@ -260,18 +369,7 @@ async def get_dashboard_logs(
     # cache_lookup rows are observability events (intentional, see audit
     # 5.11) — counted in KPIs/intents/trends but NOT in Recent Logs (would
     # show the same query 3-4× as a fake routing bug).
-    chat_where = "(endpoint != 'cache_lookup' OR endpoint IS NULL)"
-
-    date_clauses: list[str] = []
-    date_params: dict[str, Any] = {}
-    if start_dt is not None:
-        date_clauses.append("AND created_at >= :date_from")
-        date_params["date_from"] = start_dt
-    if end_dt is not None:
-        op = "<" if end_exclusive else "<="
-        date_clauses.append(f"AND created_at {op} :date_to")
-        date_params["date_to"] = end_dt
-    date_where = " ".join(date_clauses)
+    chat_where = _CHAT_WHERE
 
     # Keyset pagination: strict (created_at, id) less-than to avoid duplicates
     # on shared-second timestamps. OR form keeps it valid SQLAlchemy text()
@@ -287,6 +385,7 @@ async def get_dashboard_logs(
 
     # Fetch limit+1 to detect has_more without a separate COUNT(*).
     recent_limit = limit + 1
+    filtered_total: int | None = None
 
     if decoded:
         logs_q = await _run_one(f"""
@@ -299,18 +398,19 @@ async def get_dashboard_logs(
             FROM agent_logs
             WHERE {chat_where}
               {date_where}
+              {table_filter_where}
               {cursor_clause}
             ORDER BY created_at DESC, id DESC
             LIMIT :limit
-        """, {"limit": recent_limit, **date_params, **cursor_params})
+        """, {"limit": recent_limit, **date_params, **table_filter_params, **cursor_params})
         kpi_row = None
         perf = None
         intents_rows = []
         trends_rows = []
         users_rows = []
     else:
-        trends_date_filter = date_where if date_clauses else "AND created_at > NOW() - INTERVAL '30 days'"
-        kpi_q, intents_q, trends_q, logs_q, users_q, perf_q = await asyncio.gather(
+        trends_date_filter = date_where if date_where else "AND created_at > NOW() - INTERVAL '30 days'"
+        tasks = [
             _run_one(f"""
                 SELECT COUNT(*),
                        AVG(latency_ms),
@@ -344,9 +444,10 @@ async def get_dashboard_logs(
                 FROM agent_logs
                 WHERE {chat_where}
                   {date_where}
+                  {table_filter_where}
                 ORDER BY created_at DESC, id DESC
                 LIMIT :limit
-            """, {"limit": recent_limit, **date_params}),
+            """, {"limit": recent_limit, **date_params, **table_filter_params}),
             _run_one("""
                 SELECT user_id, learning_summary, updated_at
                 FROM user_ltm_memories
@@ -371,7 +472,18 @@ async def get_dashboard_logs(
                 FROM agent_logs
                 WHERE {chat_where} AND created_at > NOW() - INTERVAL '7 days'
             """, {"faith_min": settings.faithfulness_min}),
-        )
+        ]
+        if table_filter_where:
+            tasks.append(
+                _run_one(
+                    f"SELECT COUNT(*) FROM agent_logs WHERE {chat_where} {date_where} {table_filter_where}",
+                    {**date_params, **table_filter_params},
+                )
+            )
+        results = await asyncio.gather(*tasks)
+        kpi_q, intents_q, trends_q, logs_q, users_q, perf_q = results[:6]
+        if len(results) > 6:
+            filtered_total = int(results[6].scalar() or 0)
         kpi_row = kpi_q.fetchone()
         perf = perf_q.fetchone()
         intents_rows = intents_q.fetchall()
@@ -674,6 +786,7 @@ async def get_dashboard_logs(
         "intents": intents,
         "trends": trends,
         "logs": logs,
+        "filtered_total": filtered_total if filtered_total is not None else total,
         "next_cursor": next_cursor,
         "users": users,
         "adoption": adoption_meta,
@@ -687,6 +800,662 @@ async def get_dashboard_logs(
         await _set_cached_logs_response(cache_key, response_payload)
 
     return response_payload
+
+
+async def _load_branch_geo_lookup() -> dict[str, dict[str, str]]:
+    lookup: dict[str, dict[str, str]] = {}
+    try:
+        res = await _run_one("SELECT point, point_norm, data FROM branch_data")
+        for br in res.fetchall():
+            geo = _extract_geo_from_json(br[2])
+            pnorm = str(br[1] or "").strip() or str(br[0] or "").lower().replace(" ", "").replace("_", "")
+            if pnorm:
+                lookup[pnorm] = {
+                    "point": str(br[0] or "") or geo["point"],
+                    "area": geo["area"],
+                    "regional": geo["regional"],
+                    "pulau": geo["pulau"],
+                }
+    except Exception:
+        pass
+    return lookup
+
+
+def _resolve_row_user_geo(
+    session_id: str,
+    username: Any,
+    full_name: Any,
+    position: Any,
+    point: Any,
+    area: Any,
+    regional: Any,
+    pulau: Any,
+    branch_lookup: dict[str, dict[str, str]],
+) -> dict[str, str]:
+    meta = _parse_session_id_meta(session_id)
+    db_username = _clean_na(username)
+    db_fullname = _clean_na(full_name)
+    db_position = _clean_na(position)
+    db_point = _clean_na(point)
+    db_area = _clean_na(area)
+    db_regional = _clean_na(regional)
+    db_pulau = _clean_na(pulau)
+
+    pt_raw = db_point or meta["point"]
+    pt_norm = pt_raw.lower().replace(" ", "").replace("_", "").replace("-", "")
+    b_match = branch_lookup.get(pt_norm) or {}
+
+    final_point = _clean_na(db_point or b_match.get("point") or meta["point"])
+    final_area = _clean_na(db_area or b_match.get("area"))
+    final_regional = _clean_na(db_regional or b_match.get("regional"))
+    final_pulau = _clean_na(db_pulau or b_match.get("pulau"))
+    if not final_pulau and final_regional:
+        final_pulau = infer_pulau_from_regional(final_regional)
+
+    return {
+        "username": db_username,
+        "full_name": db_fullname or meta["full_name"] or "",
+        "position": db_position or meta["position"] or "",
+        "point": final_point,
+        "area": final_area,
+        "regional": final_regional,
+        "pulau": final_pulau,
+    }
+
+
+@router.get("/logs/sessions", summary="Get paginated active user sessions from PostgreSQL")
+async def get_dashboard_sessions(
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    account_type: str = Query(default="REAL"),
+    search: str | None = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=25, ge=1, le=100),
+    refresh: bool = Query(default=False),
+    _=Depends(verify_api_key),
+) -> Dict[str, Any]:
+    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
+    norm_acc, acc_where = _account_type_clause(account_type)
+    norm_search = search.strip() if isinstance(search, str) and search.strip() else ""
+    bypass_cache = refresh if isinstance(refresh, bool) else False
+
+    sig = hashlib.sha1(
+        f"{norm_from or 'all'}|{norm_to or 'all'}|{norm_acc}|{norm_search}|{page}|{limit}".encode()
+    ).hexdigest()[:16]
+    cache_key = f"cag:admin:sessions:v1:{sig}"
+    if not bypass_cache:
+        cached = await _get_cached_logs_response(cache_key)
+        if cached is not None:
+            return cached
+
+    offset = (page - 1) * limit
+    search_pat = f"%{norm_search}%" if norm_search else ""
+
+    sessions_sql = f"""
+        WITH filtered AS (
+            SELECT
+                COALESCE(NULLIF(TRIM(conversation_id), ''), 'Unknown') AS session_id,
+                created_at, id, username, full_name, position, point, area, regional, pulau
+            FROM agent_logs
+            WHERE {_CHAT_WHERE}
+              {date_where}
+              {acc_where}
+        ),
+        grouped AS (
+            SELECT
+                session_id,
+                COUNT(*) AS turns_count,
+                MAX(created_at) AS latest_activity,
+                (ARRAY_AGG(username ORDER BY created_at DESC, id DESC) FILTER (WHERE username IS NOT NULL AND username != ''))[1] AS username,
+                (ARRAY_AGG(full_name ORDER BY created_at DESC, id DESC) FILTER (WHERE full_name IS NOT NULL AND full_name != ''))[1] AS full_name,
+                (ARRAY_AGG(position ORDER BY created_at DESC, id DESC) FILTER (WHERE position IS NOT NULL AND position != ''))[1] AS position,
+                (ARRAY_AGG(point ORDER BY created_at DESC, id DESC) FILTER (WHERE point IS NOT NULL AND point != ''))[1] AS point,
+                (ARRAY_AGG(area ORDER BY created_at DESC, id DESC) FILTER (WHERE area IS NOT NULL AND area != ''))[1] AS area,
+                (ARRAY_AGG(regional ORDER BY created_at DESC, id DESC) FILTER (WHERE regional IS NOT NULL AND regional != ''))[1] AS regional,
+                (ARRAY_AGG(pulau ORDER BY created_at DESC, id DESC) FILTER (WHERE pulau IS NOT NULL AND pulau != ''))[1] AS pulau
+            FROM filtered
+            GROUP BY session_id
+        ),
+        searched AS (
+            SELECT *,
+                CASE
+                    WHEN session_id ~ '^[0-9]+(_|$)' THEN 'id:' || split_part(session_id, '_', 1)
+                    WHEN COALESCE(username, '') != '' THEN 'u:' || LOWER(username)
+                    ELSE 's:' || session_id
+                END AS user_key
+            FROM grouped
+            WHERE (:search_pat = '' OR (
+                session_id ILIKE :search_pat
+                OR COALESCE(username, '') ILIKE :search_pat
+                OR COALESCE(full_name, '') ILIKE :search_pat
+                OR COALESCE(position, '') ILIKE :search_pat
+                OR COALESCE(point, '') ILIKE :search_pat
+                OR COALESCE(area, '') ILIKE :search_pat
+                OR COALESCE(regional, '') ILIKE :search_pat
+                OR COALESCE(pulau, '') ILIKE :search_pat
+            ))
+        )
+        SELECT
+            session_id, turns_count, latest_activity,
+            username, full_name, position, point, area, regional, pulau,
+            COUNT(*) OVER() AS total_sessions,
+            (SELECT COUNT(DISTINCT user_key) FROM searched) AS unique_users_count
+        FROM searched
+        ORDER BY latest_activity DESC
+        LIMIT :limit OFFSET :offset
+    """
+
+    sess_res, hc_res, branch_lookup = await asyncio.gather(
+        _run_one(
+            sessions_sql,
+            {**date_params, "search_pat": search_pat, "limit": limit, "offset": offset},
+        ),
+        _run_one("SELECT COUNT(*) FROM user_kpi_data"),
+        _load_branch_geo_lookup(),
+    )
+
+    rows = sess_res.fetchall()
+    total_headcount = int(hc_res.scalar() or 0)
+    total_sessions = int(rows[0][10] or 0) if rows else 0
+    unique_users_count = int(rows[0][11] or 0) if rows else 0
+
+    sessions_out = []
+    for r in rows:
+        sid = str(r[0] or "Unknown")
+        geo = _resolve_row_user_geo(sid, r[3], r[4], r[5], r[6], r[7], r[8], r[9], branch_lookup)
+        sessions_out.append({
+            "session_id": sid,
+            "turns_count": int(r[1] or 0),
+            "latest_activity": str(r[2] or ""),
+            **geo,
+        })
+
+    payload = {
+        "sessions": sessions_out,
+        "total_sessions": total_sessions,
+        "unique_users_count": unique_users_count,
+        "total_headcount": total_headcount,
+        "page": page,
+        "limit": limit,
+        "account_type": norm_acc,
+        "range": {"date_from": norm_from, "date_to": norm_to},
+    }
+    await _set_cached_logs_response(cache_key, payload)
+    return payload
+
+
+@router.get("/logs/session-turns", summary="Get chronological chat turns for one session")
+async def get_session_turns(
+    session_id: str = Query(..., min_length=1),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    _=Depends(verify_api_key),
+) -> Dict[str, Any]:
+    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
+    res, branch_lookup = await asyncio.gather(
+        _run_one(
+            f"""
+            SELECT created_at, id, intent, latency_ms, cache_hit, query, answer,
+                   conversation_id, llm_tokens_used, or_cached_tokens, or_cost,
+                   username, full_name, position, point, area, regional, pulau
+            FROM agent_logs
+            WHERE {_CHAT_WHERE}
+              AND conversation_id = :session_id
+              {date_where}
+            ORDER BY created_at ASC, id ASC
+            LIMIT 500
+            """,
+            {"session_id": session_id, **date_params},
+        ),
+        _load_branch_geo_lookup(),
+    )
+    rows = res.fetchall()
+    turns = []
+    for r in rows:
+        sid = str(r[7] or session_id)
+        geo = _resolve_row_user_geo(sid, r[11], r[12], r[13], r[14], r[15], r[16], r[17], branch_lookup)
+        turns.append({
+            "created_at": str(r[0] or ""),
+            "intent": str(r[2]) if r[2] else "UNKNOWN",
+            "latency_ms": float(r[3]) if r[3] is not None else 0.0,
+            "cache_hit": bool(r[4]),
+            "query": str(r[5] or ""),
+            "answer": str(r[6] or ""),
+            "session_id": sid,
+            "tokens": f"{int(r[8]):,}" if r[8] else "—",
+            "tokens_raw": int(r[8]) if r[8] is not None else 0,
+            "or_cached_tokens": int(r[9]) if r[9] is not None else 0,
+            "cost": float(r[10]) if r[10] is not None else 0.0,
+            **geo,
+        })
+    return {
+        "session_id": session_id,
+        "turns": turns,
+        "turns_count": len(turns),
+        "range": {"date_from": norm_from, "date_to": norm_to},
+    }
+
+
+async def _compute_classification_data(
+    *,
+    date_from: str | None,
+    date_to: str | None,
+    account_type: str,
+    pulau: str | None,
+    regional: str | None,
+    area: str | None,
+    point: str | None,
+    position: str | None,
+    search: str | None,
+    max_verbatims_per_cat: int = 200,
+) -> Dict[str, Any]:
+    norm_from, norm_to, date_where, date_params = _build_date_filter(date_from, date_to)
+    norm_acc, acc_where = _account_type_clause(account_type)
+
+    f_pulau = pulau.strip() if isinstance(pulau, str) and pulau.strip() and pulau.strip() != "ALL" else None
+    f_regional = regional.strip() if isinstance(regional, str) and regional.strip() and regional.strip() != "ALL" else None
+    f_area = area.strip() if isinstance(area, str) and area.strip() and area.strip() != "ALL" else None
+    f_point = point.strip() if isinstance(point, str) and point.strip() and point.strip() != "ALL" else None
+    f_position = position.strip() if isinstance(position, str) and position.strip() and position.strip() != "ALL" else None
+    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
+
+    rows_res, branch_lookup = await asyncio.gather(
+        _run_one(
+            f"""
+            SELECT conversation_id, query, username, full_name, position, point, area, regional, pulau
+            FROM agent_logs
+            WHERE {_CHAT_WHERE}
+              {date_where}
+              {acc_where}
+            """,
+            date_params or None,
+        ),
+        _load_branch_geo_lookup(),
+    )
+
+    pulau_set: set[str] = set()
+    regional_set: set[str] = set()
+    area_set: set[str] = set()
+    point_set: set[str] = set()
+    position_set: set[str] = set()
+
+    cat_aggs: dict[str, dict[str, Any]] = {
+        cat: {
+            "category": cat,
+            "subtopic_hint": _DOMAIN_SUBTOPICS_HINT.get(cat, ""),
+            "count": 0,
+            "islands": {},
+            "regionals": {},
+            "points": {},
+            "positions": {},
+            "verbatim_map": {},
+        }
+        for cat in _CONSOLIDATED_DOMAINS
+    }
+    island_totals: dict[str, int] = {}
+    island_regionals: dict[str, dict[str, int]] = {}
+    point_totals: dict[str, dict[str, Any]] = {}
+    role_totals: dict[str, int] = {}
+    total = 0
+
+    for r in rows_res.fetchall():
+        sid = str(r[0] or "Unknown")
+        raw_query = str(r[1] or "").strip()
+        geo = _resolve_row_user_geo(sid, r[2], r[3], r[4], r[5], r[6], r[7], r[8], branch_lookup)
+
+        pulau_name = geo["pulau"] or "Lainnya"
+        reg_name = geo["regional"] or "Lainnya"
+        area_name = geo["area"] or "Lainnya"
+        pt_name = geo["point"] or "Lainnya"
+        role_name = geo["position"] or "Field Staff"
+        user_name = geo["full_name"] or ""
+
+        pulau_set.add(pulau_name)
+        regional_set.add(reg_name)
+        area_set.add(area_name)
+        point_set.add(pt_name)
+        position_set.add(role_name)
+
+        if f_pulau and pulau_name != f_pulau:
+            continue
+        if f_regional and reg_name != f_regional:
+            continue
+        if f_area and area_name != f_area:
+            continue
+        if f_point and pt_name != f_point:
+            continue
+        if f_position and role_name != f_position:
+            continue
+
+        cat = classify_query(raw_query)["category"]
+        if cat not in cat_aggs:
+            cat_aggs[cat] = {
+                "category": cat,
+                "subtopic_hint": _DOMAIN_SUBTOPICS_HINT.get(cat, ""),
+                "count": 0,
+                "islands": {},
+                "regionals": {},
+                "points": {},
+                "positions": {},
+                "verbatim_map": {},
+            }
+
+        if f_search:
+            if (
+                f_search not in raw_query.lower()
+                and f_search not in cat.lower()
+                and f_search not in user_name.lower()
+                and f_search not in pt_name.lower()
+                and f_search not in role_name.lower()
+            ):
+                continue
+
+        total += 1
+        agg = cat_aggs[cat]
+        agg["count"] += 1
+        agg["islands"][pulau_name] = agg["islands"].get(pulau_name, 0) + 1
+        agg["regionals"][reg_name] = agg["regionals"].get(reg_name, 0) + 1
+        agg["points"][pt_name] = agg["points"].get(pt_name, 0) + 1
+        agg["positions"][role_name] = agg["positions"].get(role_name, 0) + 1
+
+        island_totals[pulau_name] = island_totals.get(pulau_name, 0) + 1
+        role_totals[role_name] = role_totals.get(role_name, 0) + 1
+
+        reg_bucket = island_regionals.setdefault(pulau_name, {})
+        reg_bucket[reg_name] = reg_bucket.get(reg_name, 0) + 1
+
+        pt_bucket = point_totals.get(pt_name)
+        if pt_bucket is None:
+            pt_bucket = {"point": pt_name, "count": 0, "area": area_name, "regional": reg_name, "pulau": pulau_name}
+            point_totals[pt_name] = pt_bucket
+        pt_bucket["count"] += 1
+
+        if raw_query:
+            v_entry = agg["verbatim_map"].get(raw_query)
+            if v_entry is None:
+                v_entry = {"query": raw_query, "count": 0, "sample_points": []}
+                agg["verbatim_map"][raw_query] = v_entry
+            v_entry["count"] += 1
+            if pt_name and pt_name != "Lainnya" and pt_name not in v_entry["sample_points"] and len(v_entry["sample_points"]) < 3:
+                v_entry["sample_points"].append(pt_name)
+
+    sorted_cats = []
+    for agg in sorted(cat_aggs.values(), key=lambda x: x["count"], reverse=True):
+        v_sorted = sorted(agg["verbatim_map"].values(), key=lambda x: x["count"], reverse=True)
+        sorted_cats.append({
+            "category": agg["category"],
+            "subtopic_hint": agg["subtopic_hint"],
+            "count": agg["count"],
+            "pct": round((agg["count"] / total * 100.0), 4) if total > 0 else 0.0,
+            "islands": sorted(agg["islands"].items(), key=lambda x: x[1], reverse=True),
+            "positions": sorted(agg["positions"].items(), key=lambda x: x[1], reverse=True),
+            "verbatim_total": len(v_sorted),
+            "verbatims": v_sorted[:max_verbatims_per_cat] if max_verbatims_per_cat > 0 else v_sorted,
+        })
+
+    sorted_roles = sorted(role_totals.items(), key=lambda x: x[1], reverse=True)
+    sorted_islands = [
+        {
+            "name": isl,
+            "count": cnt,
+            "pct": round((cnt / total * 100.0), 2) if total > 0 else 0.0,
+            "regionals": sorted(island_regionals.get(isl, {}).items(), key=lambda x: x[1], reverse=True)[:3],
+        }
+        for isl, cnt in sorted(island_totals.items(), key=lambda x: x[1], reverse=True)
+    ]
+    sorted_points = [
+        {
+            **info,
+            "pct": round((info["count"] / total * 100.0), 2) if total > 0 else 0.0,
+        }
+        for pt, info in sorted(point_totals.items(), key=lambda x: x[1]["count"], reverse=True)
+        if pt != "Lainnya"
+    ][:10]
+
+    return {
+        "total": total,
+        "account_type": norm_acc,
+        "range": {"date_from": norm_from, "date_to": norm_to},
+        "filter_options": {
+            "pulau": sorted(pulau_set),
+            "regional": sorted(regional_set),
+            "area": sorted(area_set),
+            "point": sorted(point_set),
+            "position": sorted(position_set),
+        },
+        "top_category": {
+            "name": sorted_cats[0]["category"],
+            "count": sorted_cats[0]["count"],
+            "pct": sorted_cats[0]["pct"],
+        } if sorted_cats and total > 0 else None,
+        "top_role": {
+            "name": sorted_roles[0][0],
+            "count": sorted_roles[0][1],
+            "pct": round((sorted_roles[0][1] / total * 100.0), 2),
+        } if sorted_roles and total > 0 else None,
+        "unique_islands_count": len([k for k in island_totals if k not in ("Lainnya", "")]),
+        "unique_points_count": len([k for k in point_totals if k not in ("Lainnya", "")]),
+        "categories": sorted_cats,
+        "islands": sorted_islands,
+        "top_points": sorted_points,
+    }
+
+
+@router.get("/logs/classification", summary="Get server-aggregated topic & geo classification")
+async def get_dashboard_classification(
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    account_type: str = Query(default="REAL"),
+    pulau: str | None = Query(default=None),
+    regional: str | None = Query(default=None),
+    area: str | None = Query(default=None),
+    point: str | None = Query(default=None),
+    position: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
+    _=Depends(verify_api_key),
+) -> Dict[str, Any]:
+    bypass_cache = refresh if isinstance(refresh, bool) else False
+    sig = hashlib.sha1(
+        "|".join([
+            str(date_from or "all"),
+            str(date_to or "all"),
+            str(account_type or "REAL").upper(),
+            str(pulau or "ALL"),
+            str(regional or "ALL"),
+            str(area or "ALL"),
+            str(point or "ALL"),
+            str(position or "ALL"),
+            str(search or ""),
+        ]).encode()
+    ).hexdigest()[:16]
+    cache_key = f"cag:admin:classification:v1:{sig}"
+    if not bypass_cache:
+        cached = await _get_cached_logs_response(cache_key)
+        if cached is not None:
+            return cached
+
+    payload = await _compute_classification_data(
+        date_from=date_from,
+        date_to=date_to,
+        account_type=account_type,
+        pulau=pulau,
+        regional=regional,
+        area=area,
+        point=point,
+        position=position,
+        search=search,
+        max_verbatims_per_cat=200,
+    )
+    await _set_cached_logs_response(cache_key, payload)
+    return payload
+
+
+@router.get("/logs/export", summary="Stream chat logs or classification report as CSV")
+async def export_dashboard_csv(
+    scope: str = Query(default="logs", pattern="^(logs|classification)$"),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    intent: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    account_type: str = Query(default="REAL"),
+    pulau: str | None = Query(default=None),
+    regional: str | None = Query(default=None),
+    area: str | None = Query(default=None),
+    point: str | None = Query(default=None),
+    position: str | None = Query(default=None),
+    usd_to_idr: float = Query(default=16500.0, gt=0),
+    _=Depends(verify_api_key),
+):
+    today_str = datetime.now(_WIB_TZ).strftime("%Y-%m-%d")
+
+    if scope == "classification":
+        data = await _compute_classification_data(
+            date_from=date_from,
+            date_to=date_to,
+            account_type=account_type,
+            pulau=pulau,
+            regional=regional,
+            area=area,
+            point=point,
+            position=position,
+            search=search,
+            max_verbatims_per_cat=0,
+        )
+        buf = io.StringIO()
+        buf.write("\ufeff")
+        writer = csv.writer(buf)
+        writer.writerow([
+            "No",
+            "Classification & Field Subtopics",
+            "Frequency",
+            "% Total",
+            "Pulau Distribution",
+            "Position Distribution",
+            "Field Verbatim Queries",
+        ])
+        for idx, cat in enumerate(data["categories"], start=1):
+            isl_text = ", ".join(k for k, _ in cat["islands"])
+            pos_text = ", ".join(f"{k} ({v})" for k, v in cat["positions"])
+            verb_text = "\n".join(
+                f"• {v['query']} ({v['count']}x)" if v["count"] > 1 else f"• {v['query']}"
+                for v in cat["verbatims"]
+            )
+            writer.writerow([
+                idx,
+                cat["category"],
+                cat["count"],
+                f"{cat['pct']:.2f}%",
+                isl_text,
+                pos_text,
+                verb_text,
+            ])
+        csv_bytes = buf.getvalue().encode("utf-8")
+        return StreamingResponse(
+            iter([csv_bytes]),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="klasifikasi_query_user_{today_str}.csv"'
+            },
+        )
+
+    # scope == "logs": stream in 1,000-row keyset batches directly from Postgres
+    _, _, date_where, date_params = _build_date_filter(date_from, date_to)
+    _, _, table_filter_where, table_filter_params = _build_log_search_filter(intent, search)
+    branch_lookup = await _load_branch_geo_lookup()
+
+    async def _row_stream():
+        header_buf = io.StringIO()
+        header_buf.write("\ufeff")
+        csv.writer(header_buf).writerow([
+            "Timestamp",
+            "User ID",
+            "NIK / Username",
+            "Full Name",
+            "Position",
+            "Branch Point",
+            "Area",
+            "Regional",
+            "Pulau",
+            "Intent",
+            "User Query",
+            "Assistant Response",
+            "Latency (s)",
+            "Tokens",
+            "Cost (IDR)",
+            "Session ID",
+        ])
+        yield header_buf.getvalue().encode("utf-8")
+
+        last_ts = None
+        last_id = None
+        batch_size = 1000
+        while True:
+            cursor_sql = ""
+            cursor_p: dict[str, Any] = {}
+            if last_ts is not None and last_id is not None:
+                cursor_sql = "AND (created_at < :cursor_ts OR (created_at = :cursor_ts AND id < :cursor_id))"
+                cursor_p = {"cursor_ts": last_ts, "cursor_id": last_id}
+
+            res = await _run_one(
+                f"""
+                SELECT created_at, id, intent, latency_ms, query, answer,
+                       conversation_id, llm_tokens_used, or_cost,
+                       username, full_name, position, point, area, regional, pulau
+                FROM agent_logs
+                WHERE {_CHAT_WHERE}
+                  {date_where}
+                  {table_filter_where}
+                  {cursor_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT :limit
+                """,
+                {"limit": batch_size, **date_params, **table_filter_params, **cursor_p},
+            )
+            batch = res.fetchall()
+            if not batch:
+                break
+
+            chunk_buf = io.StringIO()
+            writer = csv.writer(chunk_buf)
+            for r in batch:
+                sid = str(r[6] or "Unknown")
+                uid = sid.split("_")[0] if "_" in sid else sid
+                geo = _resolve_row_user_geo(sid, r[9], r[10], r[11], r[12], r[13], r[14], r[15], branch_lookup)
+                lat_sec = f"{(float(r[3] or 0.0) / 1000.0):.2f}"
+                cost_idr = round(float(r[8] or 0.0) * usd_to_idr)
+                writer.writerow([
+                    str(r[0] or ""),
+                    uid,
+                    geo["username"],
+                    geo["full_name"],
+                    geo["position"],
+                    geo["point"],
+                    geo["area"],
+                    geo["regional"],
+                    geo["pulau"],
+                    str(r[2] or "UNKNOWN"),
+                    str(r[4] or ""),
+                    str(r[5] or ""),
+                    lat_sec,
+                    int(r[7] or 0),
+                    cost_idr,
+                    sid,
+                ])
+            yield chunk_buf.getvalue().encode("utf-8")
+
+            last_ts = batch[-1][0]
+            last_id = int(batch[-1][1])
+            if len(batch) < batch_size:
+                break
+
+    return StreamingResponse(
+        _row_stream(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="ava_chat_logs_{today_str}.csv"'
+        },
+    )
 
 
 @router.get("/kb", summary="Get active KB text")
