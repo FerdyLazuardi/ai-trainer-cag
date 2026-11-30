@@ -1550,20 +1550,19 @@ def _normalize_fo_role(
     session_id: str = "",
     known_fo_roles: set[str] | None = None,
 ) -> str | None:
-    """Map role/session strings to canonical Field Office role codes (BP, BM, AM, RM, HMB).
+    """Map role/session strings to canonical Field Office roles.
 
-    Returns None for Head Office / Admin / non-FO staff so KPI Impact only includes
-    Field Office users (including former/turnover FO staff whose KPI may no longer be in sheet).
+    Includes all Field Office roles (BP, BM, AM, RM, HMB, Field Collector, Field Hunter,
+    and any other FO role carrying `_fo_` or `field `), while excluding Head Office / Admin.
     """
     r = _clean_na(raw_role)
     rl = r.lower()
     sid_l = (session_id or "").lower()
 
     # Explicitly reject HO / Admin / Dev / Trainer accounts
-    if rl in ("ho", "hq", "admin", "dev", "staff", "employee", "hq operator"):
-        if "_fo_" not in sid_l:
-            return None
     if any(k in rl for k in _NON_FO_ROLE_KEYWORDS) or "_ho_" in sid_l:
+        return None
+    if rl in ("ho", "hq", "admin", "dev", "staff", "employee", "hq operator") and "_fo_" not in sid_l:
         return None
 
     # Exact match against known FO roles already present in user_kpi_data
@@ -1572,21 +1571,30 @@ def _normalize_fo_role(
             if kr.lower() == rl:
                 return kr
 
-    # Canonical FO role mapping (handles full titles from Moodle session_id & abbreviations)
+    # Canonical FO role mapping (handles Moodle session_id titles & spreadsheet codes)
     if any(k in rl for k in ("head of micro", "head hmb", "hmb")) or "_hmb" in sid_l:
         return "HMB"
-    if any(k in rl for k in ("regional manager", "rm")) and ("regional" in rl or rl == "rm"):
+    if ("regional manager" in rl) or rl == "rm" or "_regional_manager" in sid_l:
         return "RM"
-    if any(k in rl for k in ("area manager",)) or rl == "am" or "_area_manager" in sid_l:
+    if ("area manager" in rl) or rl == "am" or "_area_manager" in sid_l:
         return "AM"
     if any(k in rl for k in ("business manager", "branch manager")) or rl == "bm" or "_business_manager" in sid_l:
         return "BM"
-    if any(k in rl for k in ("business partner", "field officer", "field staff", "bp ")) or rl in ("bp", "fo") or "_business_partner" in sid_l:
+    if any(k in rl for k in ("field collector", "field collection", "collector", "collection")) or rl == "fc" or "_field_colle" in sid_l:
+        return "Field Collector"
+    if any(k in rl for k in ("field hunter", "hunter")) or rl == "fh" or "_field_hunter" in sid_l:
+        return "Field Hunter"
+    if any(k in rl for k in ("business partner", "bp ")) or rl == "bp" or "_business_partner" in sid_l:
         return "BP"
 
-    # Fallback: session_id explicitly carries '_fo_' marker (Field Office)
-    if "_fo_" in sid_l:
-        return r.upper() if (r and len(r) <= 6) else "BP"
+    # Any other Field Office role (e.g. Field Coordinator, Field Admin, FO ...)
+    if "_fo_" in sid_l or rl.startswith(("fo ", "field ")) or rl in ("fo", "field officer", "field staff"):
+        cleaned = r
+        if cleaned.lower().startswith("fo "):
+            cleaned = cleaned[3:].strip()
+        if cleaned and cleaned.lower() not in ("staff", "employee", "fo"):
+            return cleaned
+        return "Field Officer"
 
     return None
 
@@ -1730,16 +1738,21 @@ async def _compute_kpi_impact_data(
     available_months = sorted(available_months_set, reverse=True)
 
     req_month = month.strip() if isinstance(month, str) and month.strip() else ""
-    if not req_month or req_month.upper() in ("CURRENT", "LATEST", "ALL"):
-        selected_month = current_ym
+    if not req_month or req_month.upper() in ("ALL", "LATEST", "CURRENT"):
+        selected_month = "ALL"
     else:
         selected_month = req_month
 
-    bounds = _month_bounds_wib(selected_month)
-    if bounds is None:
-        raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM.")
+    usage_date_sql = ""
+    usage_params: dict[str, Any] = {}
+    if selected_month != "ALL":
+        bounds = _month_bounds_wib(selected_month)
+        if bounds is None:
+            raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM or ALL.")
+        usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
+        usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
 
-    # 2. Fetch real-user chat rows for selected actual month & keep Field Office users only
+    # 2. Fetch real-user chat rows for selected period & keep Field Office users only
     logs_res = await _run_one(
         f"""
         SELECT
@@ -1750,11 +1763,10 @@ async def _compute_kpi_impact_data(
         FROM agent_logs
         WHERE {_CHAT_WHERE}
           AND ({_REAL_USER_EXPR})
-          AND created_at >= :m_start
-          AND created_at < :m_end
+          {usage_date_sql}
         ORDER BY created_at DESC, id DESC
         """,
-        {"m_start": bounds[0], "m_end": bounds[1]},
+        usage_params or None,
     )
 
     unique_name_lookup = {k: v[0] for k, v in name_to_usernames.items() if len(set(v)) == 1}
@@ -1822,24 +1834,28 @@ async def _compute_kpi_impact_data(
             elif fname_l and fname_l in unique_name_lookup:
                 entry["roster_key"] = unique_name_lookup[fname_l]
 
-    # 3. Resolve actual month KPI score & full monthly sparkline scores
+    # 3. Resolve actual KPI score (NOT YTD Avg!) & full monthly sparkline scores
     latest_history_month = next((m for m in available_months if m != current_ym), current_ym)
 
     def _resolve_actual_kpi(emp: dict[str, Any] | None) -> tuple[float | None, str, dict[str, float]]:
         if emp is None:
             return None, "", {}
         m_scores: dict[str, float] = emp["monthly_scores"]
-        score = m_scores.get(selected_month)
-        # For current actual month (or latest synced month), fall back to Spreadsheet KPI `Skor KPI`
-        if score is None and selected_month in (current_ym, latest_history_month):
-            score = emp["current_kpi"]
-
-        # Build Jan..Dec sparkline map (matching Spreadsheet KPI trend column)
         spark_scores: dict[str, float] = dict(emp.get("month_labels_scores") or {})
-        if score is not None:
-            m_idx = int(selected_month[5:7]) - 1
-            if 0 <= m_idx < 12 and _KPI_MONTHS[m_idx] not in spark_scores:
-                spark_scores[_KPI_MONTHS[m_idx]] = round(score, 2)
+
+        if selected_month == "ALL":
+            # Actual current KPI from Spreadsheet KPI (fallback to latest recorded month — NEVER YTD avg)
+            score = emp["current_kpi"]
+            if score is None and m_scores:
+                score = sorted(m_scores.items())[-1][1]
+        else:
+            score = m_scores.get(selected_month)
+            if score is None and selected_month in (current_ym, latest_history_month):
+                score = emp["current_kpi"]
+            if score is not None:
+                m_idx = int(selected_month[5:7]) - 1
+                if 0 <= m_idx < 12 and _KPI_MONTHS[m_idx] not in spark_scores:
+                    spark_scores[_KPI_MONTHS[m_idx]] = round(score, 2)
 
         return (round(score, 2) if score is not None else None), emp.get("kpi_status", ""), spark_scores
 
@@ -1992,9 +2008,9 @@ async def _compute_kpi_impact_data(
     }
 
 
-@router.get("/logs/kpi-impact", summary="List active Field Office AI Trainer users with question counts, top topic, actual month KPI, and trend")
+@router.get("/logs/kpi-impact", summary="List active Field Office AI Trainer users with question counts, top topic, actual KPI, and trend")
 async def get_kpi_impact(
-    month: str | None = Query(default="CURRENT", description="YYYY-MM actual month or CURRENT for current WIB month"),
+    month: str | None = Query(default="ALL", description="ALL (all active FO users + latest actual KPI) or YYYY-MM"),
     role: str | None = Query(default=None),
     topic: str | None = Query(default=None),
     search: str | None = Query(default=None),
@@ -2006,7 +2022,7 @@ async def get_kpi_impact(
     bypass_cache = refresh if isinstance(refresh, bool) else False
     sig = hashlib.sha1(
         "|".join([
-            str(month or "CURRENT"),
+            str(month or "ALL"),
             str(role or "ALL"),
             str(topic or "ALL"),
             str(search or ""),
@@ -2014,7 +2030,7 @@ async def get_kpi_impact(
             str(limit),
         ]).encode()
     ).hexdigest()[:16]
-    cache_key = f"cag:admin:kpi_impact:v3:{sig}"
+    cache_key = f"cag:admin:kpi_impact:v4:{sig}"
     if not bypass_cache:
         cached = await _get_cached_logs_response(cache_key)
         if cached is not None:
@@ -2035,7 +2051,7 @@ async def get_kpi_impact(
 
 @router.get("/logs/kpi-impact/export", summary="Export Active Field Office Users + Top Topic + Actual KPI as CSV")
 async def export_kpi_impact_csv(
-    month: str | None = Query(default="CURRENT"),
+    month: str | None = Query(default="ALL"),
     role: str | None = Query(default=None),
     topic: str | None = Query(default=None),
     search: str | None = Query(default=None),

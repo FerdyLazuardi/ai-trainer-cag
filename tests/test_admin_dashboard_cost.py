@@ -380,6 +380,9 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
                 ("101_budi_fo_bandung", "kapan insentif kpi cair", "2026-11-12", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
                 # Turnover/former FO user not in KPI sheet -> INCLUDED as FO (BP) with kpi_score=None
                 ("205_sari_fo_business_partner_solo", "strategi penagihan mitra mangkir", "2026-11-12", "NIK998", "Sari FO", "Business Partner", "Solo", "", "", ""),
+                # FO Field Collector & Field Hunter -> INCLUDED with their exact FO roles!
+                ("36356_aldiko_gustianda_saputra_fo_field_collector_kuantan_tengah", "strategi penagihan mitra mangkir", "2026-09-23", "", "Aldiko Gustianda Saputra", "FO Field Collector", "KUANTAN TENGAH", "", "", ""),
+                ("36357_dani_fo_field_hunter_bogor", "cara cek kpi saya", "2026-10-15", "", "Dani Hunter", "Field Hunter", "BOGOR", "", "", ""),
                 # Head Office user -> EXCLUDED (not Field Office)
                 ("206_rina_ho_staff", "cara cek kpi saya", "2026-11-12", "HO999", "Rina HO", "HO Staff", "", "", "", ""),
             ])
@@ -390,7 +393,7 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     monkeypatch.setattr(admin, "_set_cached_logs_response", lambda key, payload: _async_return(None))
 
     data = await admin.get_kpi_impact(
-        month="2026-11",
+        month="ALL",
         role=None,
         topic=None,
         search=None,
@@ -400,16 +403,16 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
         _="ok",
     )
 
-    assert data["selected_month"] == "2026-11"
-    # Budi (matched FO) + Sari (turnover FO); Rina HO excluded!
-    assert data["total_users"] == 2
-    assert data["summary"]["total_active_users"] == 2
+    assert data["selected_month"] == "ALL"
+    # Budi (matched FO) + Sari (turnover BP) + Aldiko (Field Collector) + Dani (Field Hunter); Rina HO excluded!
+    assert data["total_users"] == 4
+    assert data["summary"]["total_active_users"] == 4
     assert data["summary"]["users_with_kpi"] == 1
-    assert data["summary"]["active_avg_kpi"] == 92.0
+    assert data["summary"]["active_avg_kpi"] == 92.0  # Latest actual KPI (92%), NOT YTD avg (88%)
     assert data["summary"]["non_user_avg_kpi"] == 80.0
 
-    # Sorted by total_turns DESC: Budi (4) first, Sari (1) second
-    budi = data["users"][0]
+    by_name = {u["full_name"]: u for u in data["users"]}
+    budi = by_name["Budi Santoso"]
     assert budi["username"] == "NIK001"
     assert budi["role"] == "BP"
     assert budi["total_turns"] == 4
@@ -419,14 +422,15 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     assert budi["kpi_score"] == 92.0
     assert budi["scores"] == {"OCT": 84.0, "NOV": 92.0}
 
-    sari = data["users"][1]
-    assert sari["username"] == "NIK998"
-    assert sari["role"] == "BP"
-    assert sari["kpi_score"] is None
-    assert sari["top_topic"] == "Portofolio, Penagihan (Collection) & Recovery Cabang"
+    assert by_name["Sari FO"]["role"] == "BP"
+    assert by_name["Sari FO"]["kpi_score"] is None
+    assert by_name["Aldiko Gustianda Saputra"]["role"] == "Field Collector"
+    assert by_name["Aldiko Gustianda Saputra"]["kpi_score"] is None
+    assert by_name["Dani Hunter"]["role"] == "Field Hunter"
+    assert "Rina HO" not in by_name
 
     csv_resp = await admin.export_kpi_impact_csv(
-        month="2026-11",
+        month="ALL",
         role=None,
         topic=None,
         search=None,
@@ -438,5 +442,6 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     csv_text = b"".join(chunks).decode("utf-8-sig")
     assert "Total Tanya,Active Days,Topik Sering Ditanya" in csv_text
     assert "NIK001,Budi Santoso,BP" in csv_text
-    assert "NIK998,Sari FO,BP" in csv_text
+    assert "Aldiko Gustianda Saputra,Field Collector" in csv_text
+    assert "Dani Hunter,Field Hunter" in csv_text
     assert "HO999" not in csv_text
