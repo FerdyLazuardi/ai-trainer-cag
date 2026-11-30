@@ -378,8 +378,10 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
                 ("101_budi_fo_bandung", "pagi", "2026-11-10", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
                 ("101_budi_fo_bandung", "cara cek kpi saya", "2026-11-11", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
                 ("101_budi_fo_bandung", "kapan insentif kpi cair", "2026-11-12", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
-                # HO user not in KPI sheet -> still listed cleanly with kpi_score=None
-                ("205_rina_ho_staff", "strategi penagihan mitra mangkir", "2026-11-12", "HO999", "Rina HO", "HO Staff", "", "", "", ""),
+                # Turnover/former FO user not in KPI sheet -> INCLUDED as FO (BP) with kpi_score=None
+                ("205_sari_fo_business_partner_solo", "strategi penagihan mitra mangkir", "2026-11-12", "NIK998", "Sari FO", "Business Partner", "Solo", "", "", ""),
+                # Head Office user -> EXCLUDED (not Field Office)
+                ("206_rina_ho_staff", "cara cek kpi saya", "2026-11-12", "HO999", "Rina HO", "HO Staff", "", "", "", ""),
             ])
         raise AssertionError(sql)
 
@@ -399,26 +401,29 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     )
 
     assert data["selected_month"] == "2026-11"
+    # Budi (matched FO) + Sari (turnover FO); Rina HO excluded!
     assert data["total_users"] == 2
     assert data["summary"]["total_active_users"] == 2
     assert data["summary"]["users_with_kpi"] == 1
     assert data["summary"]["active_avg_kpi"] == 92.0
     assert data["summary"]["non_user_avg_kpi"] == 80.0
 
-    # Sorted by total_turns DESC: Budi (4) first, Rina (1) second
+    # Sorted by total_turns DESC: Budi (4) first, Sari (1) second
     budi = data["users"][0]
     assert budi["username"] == "NIK001"
+    assert budi["role"] == "BP"
     assert budi["total_turns"] == 4
     assert budi["active_days"] == 3
     assert budi["top_topic"] == "KPI, Target & Remunerasi (Insentif / Bonus)"
     assert budi["top_topic_count"] == 2
     assert budi["kpi_score"] == 92.0
-    assert budi["kpi_delta"] == 8.0
+    assert budi["scores"] == {"OCT": 84.0, "NOV": 92.0}
 
-    rina = data["users"][1]
-    assert rina["username"] == "HO999"
-    assert rina["kpi_score"] is None
-    assert rina["top_topic"] == "Portofolio, Penagihan (Collection) & Recovery Cabang"
+    sari = data["users"][1]
+    assert sari["username"] == "NIK998"
+    assert sari["role"] == "BP"
+    assert sari["kpi_score"] is None
+    assert sari["top_topic"] == "Portofolio, Penagihan (Collection) & Recovery Cabang"
 
     csv_resp = await admin.export_kpi_impact_csv(
         month="2026-11",
@@ -433,4 +438,5 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     csv_text = b"".join(chunks).decode("utf-8-sig")
     assert "Total Tanya,Active Days,Topik Sering Ditanya" in csv_text
     assert "NIK001,Budi Santoso,BP" in csv_text
-    assert "KPI, Target & Remunerasi" in csv_text
+    assert "NIK998,Sari FO,BP" in csv_text
+    assert "HO999" not in csv_text

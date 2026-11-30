@@ -1542,6 +1542,63 @@ def _extract_year_digits(raw: Any) -> str:
 
 
 _OFF_SCOPE_TOPIC = "Interaksi Percakapan, Sapaan & Obrolan Santai (Off-Scope)"
+_NON_FO_ROLE_KEYWORDS = ("head office", "headquarters", "admin", "trainer", "developer", "hq")
+
+
+def _normalize_fo_role(
+    raw_role: str | None,
+    session_id: str = "",
+    known_fo_roles: set[str] | None = None,
+) -> str | None:
+    """Map role/session strings to canonical Field Office role codes (BP, BM, AM, RM, HMB).
+
+    Returns None for Head Office / Admin / non-FO staff so KPI Impact only includes
+    Field Office users (including former/turnover FO staff whose KPI may no longer be in sheet).
+    """
+    r = _clean_na(raw_role)
+    rl = r.lower()
+    sid_l = (session_id or "").lower()
+
+    # Explicitly reject HO / Admin / Dev / Trainer accounts
+    if rl in ("ho", "hq", "admin", "dev", "staff", "employee", "hq operator"):
+        if "_fo_" not in sid_l:
+            return None
+    if any(k in rl for k in _NON_FO_ROLE_KEYWORDS) or "_ho_" in sid_l:
+        return None
+
+    # Exact match against known FO roles already present in user_kpi_data
+    if known_fo_roles and r:
+        for kr in known_fo_roles:
+            if kr.lower() == rl:
+                return kr
+
+    # Canonical FO role mapping (handles full titles from Moodle session_id & abbreviations)
+    if any(k in rl for k in ("head of micro", "head hmb", "hmb")) or "_hmb" in sid_l:
+        return "HMB"
+    if any(k in rl for k in ("regional manager", "rm")) and ("regional" in rl or rl == "rm"):
+        return "RM"
+    if any(k in rl for k in ("area manager",)) or rl == "am" or "_area_manager" in sid_l:
+        return "AM"
+    if any(k in rl for k in ("business manager", "branch manager")) or rl == "bm" or "_business_manager" in sid_l:
+        return "BM"
+    if any(k in rl for k in ("business partner", "field officer", "field staff", "bp ")) or rl in ("bp", "fo") or "_business_partner" in sid_l:
+        return "BP"
+
+    # Fallback: session_id explicitly carries '_fo_' marker (Field Office)
+    if "_fo_" in sid_l:
+        return r.upper() if (r and len(r) <= 6) else "BP"
+
+    return None
+
+
+def _extract_kpi_status(data: dict | None) -> str:
+    if not isinstance(data, dict):
+        return ""
+    for key in ("KPI Status", "kpi_status", "Status KPI", "status_kpi"):
+        v = data.get(key)
+        if v not in (None, ""):
+            return str(v).strip()
+    return ""
 
 
 async def _compute_kpi_impact_data(
@@ -1560,9 +1617,10 @@ async def _compute_kpi_impact_data(
         _load_branch_geo_lookup(),
     )
 
-    # 1. Build KPI roster from active employees (user_kpi_data) + merge monthly history
+    # 1. Build KPI roster from Spreadsheet KPI (user_kpi_data) + monthly history (user_kpi_history)
     kpi_roster: dict[str, dict[str, Any]] = {}
     name_to_usernames: dict[str, list[str]] = {}
+    known_fo_roles: set[str] = set()
     available_months_set: set[str] = set()
 
     for r in users_res.fetchall():
@@ -1582,18 +1640,23 @@ async def _compute_kpi_impact_data(
             final_pulau = infer_pulau_from_regional(final_regional)
 
         full_name = _clean_na(r[1]) or uname
-        emp_role = _clean_na(r[2]) or "UNKNOWN"
+        raw_role = _clean_na(r[2])
+        norm_role = _normalize_fo_role(raw_role) or raw_role
+        if norm_role and norm_role.upper() not in ("HO", "HQ", "ADMIN", "UNKNOWN"):
+            known_fo_roles.add(norm_role)
+
         kpi_roster[ukey] = {
             "username": uname,
             "full_name": full_name,
-            "role": emp_role,
+            "role": norm_role or "BP",
             "point": final_point,
             "area": final_area,
             "regional": final_regional,
             "pulau": final_pulau,
             "current_kpi": _extract_current_kpi_score(data_dict),
+            "kpi_status": _extract_kpi_status(data_dict),
             "monthly_scores": {},
-            "ytd_avg": None,
+            "month_labels_scores": {},
             "in_active_roster": True,
         }
         norm_name = full_name.lower().strip()
@@ -1607,7 +1670,8 @@ async def _compute_kpi_impact_data(
         ukey = uname.lower()
         h_periode = str(r[2] or "").strip()
         h_timeframe = str(r[3] or "").strip().lower()
-        h_role = _clean_na(r[4])
+        h_role_raw = _clean_na(r[4])
+        h_role = _normalize_fo_role(h_role_raw, known_fo_roles=known_fo_roles) or h_role_raw
         h_pnorm = str(r[5] or "").strip()
         h_data = r[6] if isinstance(r[6], dict) else {}
 
@@ -1620,21 +1684,22 @@ async def _compute_kpi_impact_data(
             emp = {
                 "username": uname,
                 "full_name": full_name,
-                "role": h_role or "UNKNOWN",
+                "role": h_role or "BP",
                 "point": _clean_na(b_geo.get("point")),
                 "area": _clean_na(b_geo.get("area")),
                 "regional": reg,
                 "pulau": pul,
                 "current_kpi": None,
+                "kpi_status": "",
                 "monthly_scores": {},
-                "ytd_avg": None,
+                "month_labels_scores": {},
                 "in_active_roster": False,
             }
             kpi_roster[ukey] = emp
             norm_name = full_name.lower().strip()
             if norm_name:
                 name_to_usernames.setdefault(norm_name, []).append(ukey)
-        elif emp["role"] == "UNKNOWN" and h_role:
+        elif (not emp["role"] or emp["role"] == "UNKNOWN") and h_role:
             emp["role"] = h_role
 
         scores_obj = h_data.get("scores")
@@ -1648,35 +1713,33 @@ async def _compute_kpi_impact_data(
                 if val is not None:
                     ym = f"{year_str}-{_KPI_MONTH_TO_NUM[m_norm]:02d}"
                     emp["monthly_scores"][ym] = val
+                    emp["month_labels_scores"][m_norm] = val
                     available_months_set.add(ym)
-            avg_val = _parse_kpi_score(h_data.get("avg_score") or h_data.get("AVG_SCORE"))
-            if avg_val is not None:
-                emp["ytd_avg"] = avg_val
         elif h_timeframe == "monthly" and len(h_periode) == 7 and h_periode[4] == "-":
             val = _extract_current_kpi_score(h_data)
             if val is not None:
                 emp["monthly_scores"][h_periode] = val
+                m_idx = int(h_periode[5:7]) - 1
+                if 0 <= m_idx < 12:
+                    emp["month_labels_scores"][_KPI_MONTHS[m_idx]] = val
                 available_months_set.add(h_periode)
 
+    # Always include current actual calendar month (WIB) at top of month options
+    current_ym = datetime.now(_WIB_TZ).strftime("%Y-%m")
+    available_months_set.add(current_ym)
     available_months = sorted(available_months_set, reverse=True)
-    req_month = month.strip().upper() if isinstance(month, str) and month.strip() else "ALL"
-    if req_month == "LATEST":
-        selected_month = available_months[0] if available_months else "ALL"
-    elif req_month == "ALL":
-        selected_month = "ALL"
+
+    req_month = month.strip() if isinstance(month, str) and month.strip() else ""
+    if not req_month or req_month.upper() in ("CURRENT", "LATEST", "ALL"):
+        selected_month = current_ym
     else:
-        selected_month = month.strip() if isinstance(month, str) else "ALL"
+        selected_month = req_month
 
-    # 2. Fetch real-user chat rows for selected period & aggregate per unique active user
-    usage_date_sql = ""
-    usage_params: dict[str, Any] = {}
-    if selected_month != "ALL":
-        bounds = _month_bounds_wib(selected_month)
-        if bounds is None:
-            raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM or ALL.")
-        usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
-        usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
+    bounds = _month_bounds_wib(selected_month)
+    if bounds is None:
+        raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM.")
 
+    # 2. Fetch real-user chat rows for selected actual month & keep Field Office users only
     logs_res = await _run_one(
         f"""
         SELECT
@@ -1687,10 +1750,11 @@ async def _compute_kpi_impact_data(
         FROM agent_logs
         WHERE {_CHAT_WHERE}
           AND ({_REAL_USER_EXPR})
-          {usage_date_sql}
+          AND created_at >= :m_start
+          AND created_at < :m_end
         ORDER BY created_at DESC, id DESC
         """,
-        usage_params or None,
+        {"m_start": bounds[0], "m_end": bounds[1]},
     )
 
     unique_name_lookup = {k: v[0] for k, v in name_to_usernames.items() if len(set(v)) == 1}
@@ -1703,7 +1767,6 @@ async def _compute_kpi_impact_data(
         chat_day = str(r[2] or "")
         geo = _resolve_row_user_geo(sid, r[3], r[4], r[5], r[6], r[7], r[8], r[9], branch_lookup)
 
-        # Match same user_key identity as Active Users tab
         raw_id = sid.split("_", 1)[0] if "_" in sid else sid
         if raw_id.isdigit():
             user_key = f"id:{raw_id}"
@@ -1719,7 +1782,7 @@ async def _compute_kpi_impact_data(
                 "session_id": sid,
                 "username": geo["username"],
                 "full_name": geo["full_name"] or f"User #{raw_id}",
-                "role": geo["position"] or "",
+                "role_raw": geo["position"] or "",
                 "point": geo["point"],
                 "area": geo["area"],
                 "regional": geo["regional"],
@@ -1741,8 +1804,8 @@ async def _compute_kpi_impact_data(
                 entry["regional"] = geo["regional"]
             if not entry["pulau"] and geo["pulau"]:
                 entry["pulau"] = geo["pulau"]
-            if not entry["role"] and geo["position"]:
-                entry["role"] = geo["position"]
+            if not entry["role_raw"] and geo["position"]:
+                entry["role_raw"] = geo["position"]
 
         entry["total_turns"] += 1
         if chat_day:
@@ -1759,40 +1822,28 @@ async def _compute_kpi_impact_data(
             elif fname_l and fname_l in unique_name_lookup:
                 entry["roster_key"] = unique_name_lookup[fname_l]
 
-    # 3. Helper to resolve KPI score & MoM trend for any roster employee
-    prev_month = _prev_month_str(selected_month) if selected_month != "ALL" else None
-    latest_month = available_months[0] if available_months else None
+    # 3. Resolve actual month KPI score & full monthly sparkline scores
+    latest_history_month = next((m for m in available_months if m != current_ym), current_ym)
 
-    def _resolve_kpi(emp: dict[str, Any] | None) -> tuple[float | None, float | None, float | None]:
+    def _resolve_actual_kpi(emp: dict[str, Any] | None) -> tuple[float | None, str, dict[str, float]]:
         if emp is None:
-            return None, None, None
+            return None, "", {}
         m_scores: dict[str, float] = emp["monthly_scores"]
-        if selected_month == "ALL":
-            if emp["ytd_avg"] is not None:
-                score = emp["ytd_avg"]
-            elif m_scores:
-                score = sum(m_scores.values()) / len(m_scores)
-            else:
-                score = emp["current_kpi"]
-
-            if len(m_scores) >= 2:
-                sorted_ms = sorted(m_scores.items())
-                prev_s = sorted_ms[-2][1]
-                last_s = sorted_ms[-1][1]
-                delta = round(last_s - prev_s, 2)
-            else:
-                prev_s = None
-                delta = None
-            return (round(score, 2) if score is not None else None), (round(prev_s, 2) if prev_s is not None else None), delta
-
         score = m_scores.get(selected_month)
-        if score is None and selected_month == latest_month:
+        # For current actual month (or latest synced month), fall back to Spreadsheet KPI `Skor KPI`
+        if score is None and selected_month in (current_ym, latest_history_month):
             score = emp["current_kpi"]
-        prev_s = m_scores.get(prev_month) if prev_month else None
-        delta = round(score - prev_s, 2) if (score is not None and prev_s is not None) else None
-        return (round(score, 2) if score is not None else None), (round(prev_s, 2) if prev_s is not None else None), delta
 
-    # 4. Build simplified per-active-user rows with Top Topic & KPI
+        # Build Jan..Dec sparkline map (matching Spreadsheet KPI trend column)
+        spark_scores: dict[str, float] = dict(emp.get("month_labels_scores") or {})
+        if score is not None:
+            m_idx = int(selected_month[5:7]) - 1
+            if 0 <= m_idx < 12 and _KPI_MONTHS[m_idx] not in spark_scores:
+                spark_scores[_KPI_MONTHS[m_idx]] = round(score, 2)
+
+        return (round(score, 2) if score is not None else None), emp.get("kpi_status", ""), spark_scores
+
+    # 4. Keep ONLY Field Office users (matched in KPI roster OR FO role / _fo_ session even if turnover)
     f_role = role.strip() if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL" else None
     f_topic = topic.strip() if isinstance(topic, str) and topic.strip() and topic.strip().upper() != "ALL" else None
     f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
@@ -1804,24 +1855,29 @@ async def _compute_kpi_impact_data(
     for entry in active_users_map.values():
         rkey = entry["roster_key"]
         emp = kpi_roster.get(rkey) if rkey else None
+
+        # Determine canonical FO role; exclude HO / Admin / non-FO staff
+        if emp is not None:
+            fo_role = _normalize_fo_role(emp["role"], entry["session_id"], known_fo_roles)
+        else:
+            fo_role = _normalize_fo_role(entry["role_raw"], entry["session_id"], known_fo_roles)
+
+        if not fo_role:
+            continue
+
         if rkey:
             matched_roster_keys.add(rkey)
 
-        # Pick top substantive topic (avoid Off-Scope/Greeting unless it's the only topic)
         t_counts: dict[str, int] = entry["topic_counts"]
         substantive = [(t, c) for t, c in t_counts.items() if t != _OFF_SCOPE_TOPIC]
-        if substantive:
-            ranked_topics = sorted(substantive, key=lambda x: x[1], reverse=True)
-        else:
-            ranked_topics = sorted(t_counts.items(), key=lambda x: x[1], reverse=True)
+        ranked_topics = sorted(substantive or list(t_counts.items()), key=lambda x: x[1], reverse=True)
 
         top_topic_name = ranked_topics[0][0] if ranked_topics else _OFF_SCOPE_TOPIC
         top_topic_count = ranked_topics[0][1] if ranked_topics else 0
         second_topic_name = ranked_topics[1][0] if len(ranked_topics) > 1 else None
         second_topic_count = ranked_topics[1][1] if len(ranked_topics) > 1 else 0
 
-        kpi_score, prev_kpi_score, kpi_delta = _resolve_kpi(emp)
-        final_role = (emp["role"] if emp and emp["role"] != "UNKNOWN" else "") or entry["role"] or "Field Staff"
+        kpi_score, kpi_status, spark_scores = _resolve_actual_kpi(emp)
         final_username = (emp["username"] if emp else "") or entry["username"]
         final_name = (emp["full_name"] if emp else "") or entry["full_name"]
         final_point = (emp["point"] if emp and emp["point"] else "") or entry["point"]
@@ -1829,13 +1885,13 @@ async def _compute_kpi_impact_data(
         final_regional = (emp["regional"] if emp and emp["regional"] else "") or entry["regional"]
         final_pulau = (emp["pulau"] if emp and emp["pulau"] else "") or entry["pulau"]
 
-        role_set.add(final_role)
+        role_set.add(fo_role)
         topic_set.add(top_topic_name)
 
         all_user_rows.append({
             "username": final_username,
             "full_name": final_name,
-            "role": final_role,
+            "role": fo_role,
             "point": final_point,
             "area": final_area,
             "regional": final_regional,
@@ -1847,8 +1903,8 @@ async def _compute_kpi_impact_data(
             "second_topic": second_topic_name,
             "second_topic_count": second_topic_count,
             "kpi_score": kpi_score,
-            "prev_kpi_score": prev_kpi_score,
-            "kpi_delta": kpi_delta,
+            "kpi_status": kpi_status,
+            "scores": spark_scores,
         })
 
     # Apply filters
@@ -1871,7 +1927,6 @@ async def _compute_kpi_impact_data(
             )
         ]
 
-    # Sort by most questions asked, then KPI score
     filtered_rows.sort(
         key=lambda r: (
             r["total_turns"],
@@ -1881,14 +1936,17 @@ async def _compute_kpi_impact_data(
         reverse=True,
     )
 
-    # Lightweight Non-User avg KPI reference (from active user_kpi_data employees only)
+    # Non-User FO avg KPI reference (from active user_kpi_data FO employees only)
     non_user_kpis: list[float] = []
     for ukey, emp in kpi_roster.items():
         if not emp.get("in_active_roster") or ukey in matched_roster_keys:
             continue
-        if f_role and emp["role"] != f_role:
+        emp_fo = _normalize_fo_role(emp["role"], "", known_fo_roles)
+        if not emp_fo:
             continue
-        score, _, _ = _resolve_kpi(emp)
+        if f_role and emp_fo != f_role:
+            continue
+        score, _, _ = _resolve_actual_kpi(emp)
         if score is not None:
             non_user_kpis.append(score)
 
@@ -1896,7 +1954,6 @@ async def _compute_kpi_impact_data(
     active_avg_kpi = round(sum(active_kpis) / len(active_kpis), 2) if active_kpis else None
     non_user_avg_kpi = round(sum(non_user_kpis) / len(non_user_kpis), 2) if non_user_kpis else None
 
-    # Most common top topic across filtered active users
     topic_user_counts: dict[str, int] = {}
     for r in filtered_rows:
         topic_user_counts[r["top_topic"]] = topic_user_counts.get(r["top_topic"], 0) + 1
@@ -1911,7 +1968,7 @@ async def _compute_kpi_impact_data(
 
     return {
         "selected_month": selected_month,
-        "prev_month": prev_month,
+        "current_month": current_ym,
         "summary": {
             "total_active_users": total_filtered,
             "users_with_kpi": len(active_kpis),
@@ -1935,9 +1992,9 @@ async def _compute_kpi_impact_data(
     }
 
 
-@router.get("/logs/kpi-impact", summary="List active AI Trainer users with question counts, top topic, and KPI")
+@router.get("/logs/kpi-impact", summary="List active Field Office AI Trainer users with question counts, top topic, actual month KPI, and trend")
 async def get_kpi_impact(
-    month: str | None = Query(default="ALL", description="YYYY-MM for monthly snapshot, LATEST, or ALL for YTD"),
+    month: str | None = Query(default="CURRENT", description="YYYY-MM actual month or CURRENT for current WIB month"),
     role: str | None = Query(default=None),
     topic: str | None = Query(default=None),
     search: str | None = Query(default=None),
@@ -1949,7 +2006,7 @@ async def get_kpi_impact(
     bypass_cache = refresh if isinstance(refresh, bool) else False
     sig = hashlib.sha1(
         "|".join([
-            str(month or "ALL"),
+            str(month or "CURRENT"),
             str(role or "ALL"),
             str(topic or "ALL"),
             str(search or ""),
@@ -1957,7 +2014,7 @@ async def get_kpi_impact(
             str(limit),
         ]).encode()
     ).hexdigest()[:16]
-    cache_key = f"cag:admin:kpi_impact:v2:{sig}"
+    cache_key = f"cag:admin:kpi_impact:v3:{sig}"
     if not bypass_cache:
         cached = await _get_cached_logs_response(cache_key)
         if cached is not None:
@@ -1976,9 +2033,9 @@ async def get_kpi_impact(
     return payload
 
 
-@router.get("/logs/kpi-impact/export", summary="Export Active Users + Top Topic + KPI list as CSV")
+@router.get("/logs/kpi-impact/export", summary="Export Active Field Office Users + Top Topic + Actual KPI as CSV")
 async def export_kpi_impact_csv(
-    month: str | None = Query(default="ALL"),
+    month: str | None = Query(default="CURRENT"),
     role: str | None = Query(default=None),
     topic: str | None = Query(default=None),
     search: str | None = Query(default=None),
@@ -1992,13 +2049,13 @@ async def export_kpi_impact_csv(
         include_all_employees=True,
     )
     today_str = datetime.now(_WIB_TZ).strftime("%Y-%m-%d")
-    period_tag = str(data["selected_month"] or "all").replace("/", "-")
+    period_tag = str(data["selected_month"] or "current").replace("/", "-")
 
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf)
     writer.writerow([
-        "Period",
+        "Month",
         "NIK / Username",
         "Full Name",
         "Role",
@@ -2010,9 +2067,8 @@ async def export_kpi_impact_csv(
         "Active Days",
         "Topik Sering Ditanya",
         "Frekuensi Topik",
-        "KPI Score (%)",
-        "Prev KPI Score (%)",
-        "Tren KPI (pts)",
+        "Skor KPI (%)",
+        "KPI Status",
     ])
     for u in data["users"]:
         writer.writerow([
@@ -2029,8 +2085,7 @@ async def export_kpi_impact_csv(
             u["top_topic"],
             u["top_topic_count"],
             "" if u["kpi_score"] is None else f"{u['kpi_score']:.2f}",
-            "" if u["prev_kpi_score"] is None else f"{u['prev_kpi_score']:.2f}",
-            "" if u["kpi_delta"] is None else f"{u['kpi_delta']:+.2f}",
+            u.get("kpi_status", ""),
         ])
     csv_bytes = buf.getvalue().encode("utf-8")
     return StreamingResponse(
