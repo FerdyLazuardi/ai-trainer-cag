@@ -363,8 +363,8 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
             return Result(all=[])
         if "FROM user_kpi_data" in sql:
             return Result(all=[
-                ("NIK001", "Budi Santoso", "BP", "bandung", "2026-11", {"Skor KPI": "92%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
-                ("NIK002", "Ani Wijaya", "BP", "bandung", "2026-11", {"Skor KPI": "80%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
+                ("NIK001", "Budi Santoso", "BP", "bandung", "2026-11", {"Skor KPI": "92%", "KPI Status": "Exceed", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
+                ("NIK002", "Ani Wijaya", "Bussines Partner", "bandung", "2026-11", {"Skor KPI": "80%", "KPI Status": "Need Improvement", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
             ])
         if "FROM user_kpi_history" in sql:
             return Result(all=[
@@ -378,8 +378,8 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
                 ("101_budi_fo_bandung", "pagi", "2026-11-10", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
                 ("101_budi_fo_bandung", "cara cek kpi saya", "2026-11-11", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
                 ("101_budi_fo_bandung", "kapan insentif kpi cair", "2026-11-12", "NIK001", "Budi Santoso", "BP", "Bandung", "Jabar 1", "Jawa Barat", "Jawa"),
-                # Turnover/former FO user not in KPI sheet -> INCLUDED as FO (BP) with kpi_score=None
-                ("205_sari_fo_business_partner_solo", "strategi penagihan mitra mangkir", "2026-11-12", "NIK998", "Sari FO", "Business Partner", "Solo", "", "", ""),
+                # Turnover/former FO user with typo "Bussines Partner" -> merges cleanly into "BP"
+                ("205_sari_fo_bussines_partner_solo", "strategi penagihan mitra mangkir", "2026-11-12", "NIK998", "Sari FO", "Bussines Partner", "Solo", "", "", ""),
                 # FO Field Collector & Field Hunter -> INCLUDED with their exact FO roles!
                 ("36356_aldiko_gustianda_saputra_fo_field_collector_kuantan_tengah", "strategi penagihan mitra mangkir", "2026-09-23", "", "Aldiko Gustianda Saputra", "FO Field Collector", "KUANTAN TENGAH", "", "", ""),
                 ("36357_dani_fo_field_hunter_bogor", "cara cek kpi saya", "2026-10-15", "", "Dani Hunter", "Field Hunter", "BOGOR", "", "", ""),
@@ -410,6 +410,11 @@ async def test_kpi_impact_lists_active_users_with_top_topic_and_kpi(monkeypatch)
     assert data["summary"]["users_with_kpi"] == 1
     assert data["summary"]["active_avg_kpi"] == 92.0  # Latest actual KPI (92%), NOT YTD avg (88%)
     assert data["summary"]["non_user_avg_kpi"] == 80.0
+    assert data["summary"]["kpi_gap"] == 12.0
+    assert data["summary"]["active_achieved_pct"] == 100.0
+    assert data["summary"]["non_user_achieved_pct"] == 0.0
+    assert "Bussines Partner" not in data["filter_options"]["roles"]
+    assert "BP" in data["filter_options"]["roles"]
 
     by_name = {u["full_name"]: u for u in data["users"]}
     budi = by_name["Budi Santoso"]

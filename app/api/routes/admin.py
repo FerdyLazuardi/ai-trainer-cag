@@ -1553,7 +1553,8 @@ def _normalize_fo_role(
     """Map role/session strings to canonical Field Office roles.
 
     Includes all Field Office roles (BP, BM, AM, RM, HMB, Field Collector, Field Hunter,
-    and any other FO role carrying `_fo_` or `field `), while excluding Head Office / Admin.
+    and any other FO role carrying `_fo_` or `field `), merges common typos like
+    `Bussines Partner` into `BP`, and excludes Head Office / Admin.
     """
     r = _clean_na(raw_role)
     rl = r.lower()
@@ -1565,29 +1566,38 @@ def _normalize_fo_role(
     if rl in ("ho", "hq", "admin", "dev", "staff", "employee", "hq operator") and "_fo_" not in sid_l:
         return None
 
-    # Exact match against known FO roles already present in user_kpi_data
-    if known_fo_roles and r:
-        for kr in known_fo_roles:
-            if kr.lower() == rl:
-                return kr
-
-    # Canonical FO role mapping (handles Moodle session_id titles & spreadsheet codes)
+    # Canonical FO role mapping FIRST (merges typos like "Bussines Partner" -> "BP")
     if any(k in rl for k in ("head of micro", "head hmb", "hmb")) or "_hmb" in sid_l:
         return "HMB"
     if ("regional manager" in rl) or rl == "rm" or "_regional_manager" in sid_l:
         return "RM"
     if ("area manager" in rl) or rl == "am" or "_area_manager" in sid_l:
         return "AM"
-    if any(k in rl for k in ("business manager", "branch manager")) or rl == "bm" or "_business_manager" in sid_l:
+    if any(
+        k in rl
+        for k in ("business manager", "bussines manager", "bussiness manager", "busines manager", "branch manager")
+    ) or rl == "bm" or any(k in sid_l for k in ("_business_manager", "_bussines_manager", "_bussiness_manager")):
         return "BM"
     if any(k in rl for k in ("field collector", "field collection", "collector", "collection")) or rl == "fc" or "_field_colle" in sid_l:
         return "Field Collector"
     if any(k in rl for k in ("field hunter", "hunter")) or rl == "fh" or "_field_hunter" in sid_l:
         return "Field Hunter"
-    if any(k in rl for k in ("business partner", "bp ")) or rl == "bp" or "_business_partner" in sid_l:
+    if any(
+        k in rl
+        for k in ("business partner", "bussines partner", "bussiness partner", "busines partner", "bisnis partner", "bp ")
+    ) or rl == "bp" or any(
+        k in sid_l
+        for k in ("_business_partner", "_bussines_partner", "_bussiness_partner", "_busines_partner")
+    ):
         return "BP"
 
-    # Any other Field Office role (e.g. Field Coordinator, Field Admin, FO ...)
+    # Exact match against other known FO roles present in user_kpi_data
+    if known_fo_roles and r:
+        for kr in known_fo_roles:
+            if kr.lower() == rl:
+                return kr
+
+    # Any other Field Office role (e.g. Area Portfolio Recovery, Agent Partner, FO ...)
     if "_fo_" in sid_l or rl.startswith(("fo ", "field ")) or rl in ("fo", "field officer", "field staff"):
         cleaned = r
         if cleaned.lower().startswith("fo "):
@@ -1597,6 +1607,17 @@ def _normalize_fo_role(
         return "Field Officer"
 
     return None
+
+
+def _is_kpi_achieved(status: str | None) -> bool | None:
+    s = (status or "").strip().lower()
+    if not s or s in ("-", "n/a", "na", "none", "null"):
+        return None
+    if "exceed" in s:
+        return True
+    if "achieve" in s and "not achieve" not in s and "unachieve" not in s and "belum" not in s:
+        return True
+    return False
 
 
 def _extract_kpi_status(data: dict | None) -> str:
@@ -1952,8 +1973,10 @@ async def _compute_kpi_impact_data(
         reverse=True,
     )
 
-    # Non-User FO avg KPI reference (from active user_kpi_data FO employees only)
+    # Non-User FO avg KPI & Achieve/Exceed reference (from active user_kpi_data FO employees only)
     non_user_kpis: list[float] = []
+    non_user_achieved = 0
+    non_user_status_total = 0
     for ukey, emp in kpi_roster.items():
         if not emp.get("in_active_roster") or ukey in matched_roster_keys:
             continue
@@ -1962,13 +1985,42 @@ async def _compute_kpi_impact_data(
             continue
         if f_role and emp_fo != f_role:
             continue
-        score, _, _ = _resolve_actual_kpi(emp)
+        score, k_status, _ = _resolve_actual_kpi(emp)
         if score is not None:
             non_user_kpis.append(score)
+        ach = _is_kpi_achieved(k_status)
+        if ach is not None:
+            non_user_status_total += 1
+            if ach:
+                non_user_achieved += 1
 
     active_kpis = [r["kpi_score"] for r in filtered_rows if r["kpi_score"] is not None]
+    active_achieved = 0
+    active_status_total = 0
+    for r in filtered_rows:
+        ach = _is_kpi_achieved(r.get("kpi_status"))
+        if ach is not None:
+            active_status_total += 1
+            if ach:
+                active_achieved += 1
+
     active_avg_kpi = round(sum(active_kpis) / len(active_kpis), 2) if active_kpis else None
     non_user_avg_kpi = round(sum(non_user_kpis) / len(non_user_kpis), 2) if non_user_kpis else None
+    kpi_gap = (
+        round(active_avg_kpi - non_user_avg_kpi, 2)
+        if (active_avg_kpi is not None and non_user_avg_kpi is not None)
+        else None
+    )
+    active_achieved_pct = (
+        round(active_achieved / active_status_total * 100.0, 1)
+        if active_status_total > 0
+        else None
+    )
+    non_user_achieved_pct = (
+        round(non_user_achieved / non_user_status_total * 100.0, 1)
+        if non_user_status_total > 0
+        else None
+    )
 
     topic_user_counts: dict[str, int] = {}
     for r in filtered_rows:
@@ -1991,6 +2043,14 @@ async def _compute_kpi_impact_data(
             "avg_turns": round(sum(r["total_turns"] for r in filtered_rows) / total_filtered, 1) if total_filtered > 0 else 0.0,
             "active_avg_kpi": active_avg_kpi,
             "non_user_avg_kpi": non_user_avg_kpi,
+            "non_user_with_kpi": len(non_user_kpis),
+            "kpi_gap": kpi_gap,
+            "active_achieved_pct": active_achieved_pct,
+            "active_achieved_count": active_achieved,
+            "active_status_total": active_status_total,
+            "non_user_achieved_pct": non_user_achieved_pct,
+            "non_user_achieved_count": non_user_achieved,
+            "non_user_status_total": non_user_status_total,
             "top_topic": {
                 "name": top_overall[0][0],
                 "user_count": top_overall[0][1],
@@ -2030,7 +2090,7 @@ async def get_kpi_impact(
             str(limit),
         ]).encode()
     ).hexdigest()[:16]
-    cache_key = f"cag:admin:kpi_impact:v4:{sig}"
+    cache_key = f"cag:admin:kpi_impact:v5:{sig}"
     if not bypass_cache:
         cached = await _get_cached_logs_response(cache_key)
         if cached is not None:
