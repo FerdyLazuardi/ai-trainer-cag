@@ -1458,6 +1458,601 @@ async def export_dashboard_csv(
     )
 
 
+_KPI_MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+_KPI_MONTH_TO_NUM = {m: i + 1 for i, m in enumerate(_KPI_MONTHS)}
+_KPI_MONTH_ALIASES = {
+    "jan": "JAN", "feb": "FEB", "mar": "MAR", "apr": "APR", "may": "MAY", "mei": "MAY",
+    "jun": "JUN", "jul": "JUL", "aug": "AUG", "agu": "AUG", "sep": "SEP", "oct": "OCT",
+    "okt": "OCT", "nov": "NOV", "dec": "DEC", "des": "DEC",
+}
+
+
+def _parse_kpi_score(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return None if (f != f) else f  # guard NaN
+    s = str(val).strip()
+    if not s or s.lower() in ("-", "n/a", "na", "none", "null", "nan", "#n/a", "#div/0!", "#value!"):
+        return None
+    s = s.replace("%", "").replace(",", ".").strip()
+    try:
+        f = float(s)
+        return None if (f != f) else f
+    except ValueError:
+        return None
+
+
+def _extract_current_kpi_score(data: dict | None) -> float | None:
+    if not isinstance(data, dict):
+        return None
+    for key in ("Skor KPI", "skor_kpi", "score", "kpi_score", "avg_score", "AVG_SCORE"):
+        if key in data:
+            parsed = _parse_kpi_score(data.get(key))
+            if parsed is not None:
+                return parsed
+    lowered = {str(k).lower().strip(): v for k, v in data.items()}
+    for key in ("skor kpi", "skor_kpi", "kpi score", "kpi_score", "avg_score", "score"):
+        if key in lowered:
+            parsed = _parse_kpi_score(lowered.get(key))
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _month_bounds_wib(month_str: str) -> tuple[datetime, datetime] | None:
+    """Return [start_wib, next_month_start_wib) for 'YYYY-MM'."""
+    if not isinstance(month_str, str) or len(month_str) != 7 or month_str[4] != "-":
+        return None
+    try:
+        y = int(month_str[:4])
+        m = int(month_str[5:7])
+        if not (1 <= m <= 12):
+            return None
+        start = datetime(y, m, 1, tzinfo=_WIB_TZ)
+        next_y, next_m = (y + 1, 1) if m == 12 else (y, m + 1)
+        end = datetime(next_y, next_m, 1, tzinfo=_WIB_TZ)
+        return start, end
+    except ValueError:
+        return None
+
+
+def _prev_month_str(month_str: str) -> str | None:
+    if not isinstance(month_str, str) or len(month_str) != 7 or month_str[4] != "-":
+        return None
+    try:
+        y = int(month_str[:4])
+        m = int(month_str[5:7])
+        if not (1 <= m <= 12):
+            return None
+        py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
+        return f"{py:04d}-{pm:02d}"
+    except ValueError:
+        return None
+
+
+def _extract_year_digits(raw: Any) -> str:
+    s = str(raw or "").strip()
+    for i in range(len(s) - 3):
+        chunk = s[i : i + 4]
+        if chunk.isdigit() and chunk.startswith(("20", "19")):
+            return chunk
+    return str(datetime.now(_WIB_TZ).year)
+
+
+async def _compute_kpi_impact_data(
+    *,
+    month: str | None,
+    role: str | None,
+    pulau: str | None,
+    regional: str | None,
+    search: str | None,
+    status: str = "ALL",
+    page: int = 1,
+    limit: int = 25,
+    include_all_employees: bool = False,
+) -> Dict[str, Any]:
+    users_res, hist_res, branch_lookup = await asyncio.gather(
+        _run_one("SELECT username, full_name, role, point_norm, periode, data FROM user_kpi_data"),
+        _run_one("SELECT username, full_name, periode, timeframe, role, point_norm, data FROM user_kpi_history"),
+        _load_branch_geo_lookup(),
+    )
+
+    # 1. Build unified employee registry keyed by normalized username (NIK)
+    employees: dict[str, dict[str, Any]] = {}
+    name_to_usernames: dict[str, list[str]] = {}
+    available_months_set: set[str] = set()
+
+    for r in users_res.fetchall():
+        uname = str(r[0] or "").strip()
+        if not uname:
+            continue
+        ukey = uname.lower()
+        data_dict = r[5] if isinstance(r[5], dict) else {}
+        geo = _extract_geo_from_json(data_dict)
+        pnorm = str(r[3] or "").strip() or geo["point"].lower().replace(" ", "").replace("_", "")
+        b_geo = branch_lookup.get(pnorm) or {}
+        final_point = _clean_na(geo["point"] or b_geo.get("point"))
+        final_area = _clean_na(geo["area"] or b_geo.get("area"))
+        final_regional = _clean_na(geo["regional"] or b_geo.get("regional"))
+        final_pulau = _clean_na(geo["pulau"] or b_geo.get("pulau"))
+        if not final_pulau and final_regional:
+            final_pulau = infer_pulau_from_regional(final_regional)
+
+        full_name = _clean_na(r[1]) or uname
+        emp_role = _clean_na(r[2]) or "UNKNOWN"
+        employees[ukey] = {
+            "username": uname,
+            "full_name": full_name,
+            "role": emp_role,
+            "point": final_point,
+            "area": final_area,
+            "regional": final_regional,
+            "pulau": final_pulau,
+            "current_kpi": _extract_current_kpi_score(data_dict),
+            "monthly_scores": {},
+            "ytd_avg": None,
+            "total_turns": 0,
+            "active_days": 0,
+        }
+        norm_name = full_name.lower().strip()
+        if norm_name:
+            name_to_usernames.setdefault(norm_name, []).append(ukey)
+
+    for r in hist_res.fetchall():
+        uname = str(r[0] or "").strip()
+        if not uname:
+            continue
+        ukey = uname.lower()
+        h_periode = str(r[2] or "").strip()
+        h_timeframe = str(r[3] or "").strip().lower()
+        h_role = _clean_na(r[4])
+        h_pnorm = str(r[5] or "").strip()
+        h_data = r[6] if isinstance(r[6], dict) else {}
+
+        emp = employees.get(ukey)
+        if emp is None:
+            b_geo = branch_lookup.get(h_pnorm) or {}
+            reg = _clean_na(b_geo.get("regional"))
+            pul = _clean_na(b_geo.get("pulau")) or (infer_pulau_from_regional(reg) if reg else "")
+            full_name = _clean_na(r[1]) or uname
+            emp = {
+                "username": uname,
+                "full_name": full_name,
+                "role": h_role or "UNKNOWN",
+                "point": _clean_na(b_geo.get("point")),
+                "area": _clean_na(b_geo.get("area")),
+                "regional": reg,
+                "pulau": pul,
+                "current_kpi": None,
+                "monthly_scores": {},
+                "ytd_avg": None,
+                "total_turns": 0,
+                "active_days": 0,
+            }
+            employees[ukey] = emp
+            norm_name = full_name.lower().strip()
+            if norm_name:
+                name_to_usernames.setdefault(norm_name, []).append(ukey)
+        elif emp["role"] == "UNKNOWN" and h_role:
+            emp["role"] = h_role
+
+        scores_obj = h_data.get("scores")
+        if isinstance(scores_obj, dict) and scores_obj:
+            year_str = _extract_year_digits(h_periode)
+            for mk, mv in scores_obj.items():
+                m_norm = _KPI_MONTH_ALIASES.get(str(mk).lower().strip())
+                if not m_norm:
+                    continue
+                val = _parse_kpi_score(mv)
+                if val is not None:
+                    ym = f"{year_str}-{_KPI_MONTH_TO_NUM[m_norm]:02d}"
+                    emp["monthly_scores"][ym] = val
+                    available_months_set.add(ym)
+            avg_val = _parse_kpi_score(h_data.get("avg_score") or h_data.get("AVG_SCORE"))
+            if avg_val is not None:
+                emp["ytd_avg"] = avg_val
+        elif h_timeframe == "monthly" and len(h_periode) == 7 and h_periode[4] == "-":
+            val = _extract_current_kpi_score(h_data)
+            if val is not None:
+                emp["monthly_scores"][h_periode] = val
+                available_months_set.add(h_periode)
+
+    available_months = sorted(available_months_set, reverse=True)
+    req_month = month.strip().upper() if isinstance(month, str) and month.strip() else "ALL"
+    if req_month == "LATEST":
+        selected_month = available_months[0] if available_months else "ALL"
+    elif req_month == "ALL":
+        selected_month = "ALL"
+    else:
+        selected_month = month.strip() if isinstance(month, str) else "ALL"
+
+    # 2. Aggregate AI Trainer usage for the selected month (or all time)
+    usage_date_sql = ""
+    usage_params: dict[str, Any] = {}
+    if selected_month != "ALL":
+        bounds = _month_bounds_wib(selected_month)
+        if bounds is None:
+            raise HTTPException(status_code=400, detail=f"Invalid month '{selected_month}'. Use YYYY-MM or ALL.")
+        usage_date_sql = "AND created_at >= :m_start AND created_at < :m_end"
+        usage_params = {"m_start": bounds[0], "m_end": bounds[1]}
+
+    usage_res = await _run_one(
+        f"""
+        SELECT
+            LOWER(TRIM(COALESCE(username, ''))) AS uname,
+            LOWER(TRIM(COALESCE(full_name, ''))) AS fname,
+            COALESCE(conversation_id, '') AS sid,
+            COUNT(*) AS turns,
+            COUNT(DISTINCT DATE(created_at AT TIME ZONE 'Asia/Jakarta')) AS active_days
+        FROM agent_logs
+        WHERE {_CHAT_WHERE}
+          AND ({_REAL_USER_EXPR})
+          {usage_date_sql}
+        GROUP BY 1, 2, 3
+        """,
+        usage_params or None,
+    )
+
+    unique_name_lookup = {k: v[0] for k, v in name_to_usernames.items() if len(set(v)) == 1}
+    matched_usage_users: set[str] = set()
+    unmatched_usage_turns = 0
+
+    for ur in usage_res.fetchall():
+        uname_l = str(ur[0] or "").strip()
+        fname_l = str(ur[1] or "").strip()
+        sid = str(ur[2] or "").strip()
+        turns = int(ur[3] or 0)
+        act_days = int(ur[4] or 0)
+
+        target_key: str | None = None
+        if uname_l and uname_l in employees:
+            target_key = uname_l
+        elif fname_l and fname_l in unique_name_lookup:
+            target_key = unique_name_lookup[fname_l]
+        elif sid:
+            parsed_name = _parse_session_id_meta(sid).get("full_name", "").lower().strip()
+            if parsed_name and parsed_name in unique_name_lookup:
+                target_key = unique_name_lookup[parsed_name]
+
+        if target_key is not None:
+            emp = employees[target_key]
+            emp["total_turns"] += turns
+            emp["active_days"] += act_days
+            matched_usage_users.add(target_key)
+        else:
+            unmatched_usage_turns += turns
+
+    # 3. Resolve KPI score & Before-After delta per employee
+    prev_month = _prev_month_str(selected_month) if selected_month != "ALL" else None
+    latest_month = available_months[0] if available_months else None
+
+    f_role = role.strip() if isinstance(role, str) and role.strip() and role.strip().upper() != "ALL" else None
+    f_pulau = pulau.strip() if isinstance(pulau, str) and pulau.strip() and pulau.strip().upper() != "ALL" else None
+    f_regional = regional.strip() if isinstance(regional, str) and regional.strip() and regional.strip().upper() != "ALL" else None
+    f_search = search.strip().lower() if isinstance(search, str) and search.strip() else ""
+    f_status = (status or "ALL").strip().upper() if isinstance(status, str) else "ALL"
+
+    role_set: set[str] = set()
+    pulau_set: set[str] = set()
+    regional_set: set[str] = set()
+
+    cohort_rows: list[dict[str, Any]] = []
+    for emp in employees.values():
+        emp_role = emp["role"] or "UNKNOWN"
+        emp_pulau = emp["pulau"] or "Lainnya"
+        emp_regional = emp["regional"] or "Lainnya"
+
+        if emp_role != "UNKNOWN":
+            role_set.add(emp_role)
+        pulau_set.add(emp_pulau)
+        regional_set.add(emp_regional)
+
+        if f_role and emp_role != f_role:
+            continue
+        if f_pulau and emp_pulau != f_pulau:
+            continue
+        if f_regional and emp_regional != f_regional:
+            continue
+
+        m_scores: dict[str, float] = emp["monthly_scores"]
+        kpi_score: float | None = None
+        prev_score: float | None = None
+
+        if selected_month == "ALL":
+            if emp["ytd_avg"] is not None:
+                kpi_score = emp["ytd_avg"]
+            elif m_scores:
+                kpi_score = sum(m_scores.values()) / len(m_scores)
+            else:
+                kpi_score = emp["current_kpi"]
+
+            if len(m_scores) >= 2:
+                sorted_ms = sorted(m_scores.items())
+                prev_score = sorted_ms[0][1]
+                latest_score = sorted_ms[-1][1]
+                kpi_delta = round(latest_score - prev_score, 2)
+            else:
+                kpi_delta = None
+        else:
+            kpi_score = m_scores.get(selected_month)
+            if kpi_score is None and selected_month == latest_month:
+                kpi_score = emp["current_kpi"]
+            if prev_month:
+                prev_score = m_scores.get(prev_month)
+            kpi_delta = (
+                round(kpi_score - prev_score, 2)
+                if (kpi_score is not None and prev_score is not None)
+                else None
+            )
+
+        cohort_rows.append({
+            "username": emp["username"],
+            "full_name": emp["full_name"],
+            "role": emp_role,
+            "point": emp["point"],
+            "area": emp["area"],
+            "regional": emp_regional if emp["regional"] else "",
+            "pulau": emp_pulau if emp["pulau"] else "",
+            "is_active": emp["total_turns"] > 0,
+            "total_turns": emp["total_turns"],
+            "active_days": emp["active_days"],
+            "kpi_score": round(kpi_score, 2) if kpi_score is not None else None,
+            "prev_kpi_score": round(prev_score, 2) if prev_score is not None else None,
+            "kpi_delta": kpi_delta,
+        })
+
+    # 4. Aggregate Active vs Non-User summary & Per-Role comparison
+    def _avg(vals: list[float]) -> float | None:
+        return round(sum(vals) / len(vals), 2) if vals else None
+
+    active_list = [r for r in cohort_rows if r["is_active"]]
+    non_list = [r for r in cohort_rows if not r["is_active"]]
+
+    active_kpis = [r["kpi_score"] for r in active_list if r["kpi_score"] is not None]
+    non_kpis = [r["kpi_score"] for r in non_list if r["kpi_score"] is not None]
+    active_deltas = [r["kpi_delta"] for r in active_list if r["kpi_delta"] is not None]
+    non_deltas = [r["kpi_delta"] for r in non_list if r["kpi_delta"] is not None]
+
+    active_avg_kpi = _avg(active_kpis)
+    non_avg_kpi = _avg(non_kpis)
+    active_avg_delta = _avg(active_deltas)
+    non_avg_delta = _avg(non_deltas)
+
+    kpi_gap = (
+        round(active_avg_kpi - non_avg_kpi, 2)
+        if (active_avg_kpi is not None and non_avg_kpi is not None)
+        else None
+    )
+    delta_gap = (
+        round(active_avg_delta - non_avg_delta, 2)
+        if (active_avg_delta is not None and non_avg_delta is not None)
+        else None
+    )
+
+    by_role_map: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for row in cohort_rows:
+        bucket = by_role_map.setdefault(row["role"], {"active": [], "non": []})
+        if row["is_active"]:
+            bucket["active"].append(row)
+        else:
+            bucket["non"].append(row)
+
+    by_role: list[dict[str, Any]] = []
+    for r_name, b in by_role_map.items():
+        a_rows = b["active"]
+        n_rows = b["non"]
+        tot_r = len(a_rows) + len(n_rows)
+        a_kpi = _avg([x["kpi_score"] for x in a_rows if x["kpi_score"] is not None])
+        n_kpi = _avg([x["kpi_score"] for x in n_rows if x["kpi_score"] is not None])
+        a_del = _avg([x["kpi_delta"] for x in a_rows if x["kpi_delta"] is not None])
+        n_del = _avg([x["kpi_delta"] for x in n_rows if x["kpi_delta"] is not None])
+        by_role.append({
+            "role": r_name,
+            "total_employees": tot_r,
+            "active_count": len(a_rows),
+            "non_user_count": len(n_rows),
+            "adoption_pct": round((len(a_rows) / tot_r * 100.0), 1) if tot_r > 0 else 0.0,
+            "active_avg_kpi": a_kpi,
+            "non_user_avg_kpi": n_kpi,
+            "kpi_gap": round(a_kpi - n_kpi, 2) if (a_kpi is not None and n_kpi is not None) else None,
+            "active_avg_delta": a_del,
+            "non_user_avg_delta": n_del,
+            "delta_gap": round(a_del - n_del, 2) if (a_del is not None and n_del is not None) else None,
+        })
+    by_role.sort(key=lambda x: (x["active_count"], x["total_employees"]), reverse=True)
+
+    # 5. Employee detail table filtering & pagination
+    table_rows = cohort_rows
+    if f_status == "ACTIVE":
+        table_rows = [r for r in table_rows if r["is_active"]]
+    elif f_status == "NON_USER":
+        table_rows = [r for r in table_rows if not r["is_active"]]
+    if f_search:
+        table_rows = [
+            r for r in table_rows
+            if (
+                f_search in r["username"].lower()
+                or f_search in r["full_name"].lower()
+                or f_search in r["point"].lower()
+                or f_search in r["area"].lower()
+                or f_search in r["regional"].lower()
+                or f_search in r["role"].lower()
+            )
+        ]
+
+    table_rows.sort(
+        key=lambda r: (
+            1 if r["is_active"] else 0,
+            r["total_turns"],
+            r["kpi_score"] if r["kpi_score"] is not None else -1.0,
+        ),
+        reverse=True,
+    )
+
+    total_filtered = len(table_rows)
+    if include_all_employees:
+        page_rows = table_rows
+    else:
+        start_i = (page - 1) * limit
+        page_rows = table_rows[start_i : start_i + limit]
+
+    total_cohort = len(cohort_rows)
+    return {
+        "selected_month": selected_month,
+        "prev_month": prev_month,
+        "summary": {
+            "total_employees": total_cohort,
+            "adoption_pct": round((len(active_list) / total_cohort * 100.0), 1) if total_cohort > 0 else 0.0,
+            "active_users": {
+                "count": len(active_list),
+                "with_kpi_count": len(active_kpis),
+                "avg_kpi": active_avg_kpi,
+                "avg_delta": active_avg_delta,
+                "avg_turns": round(sum(r["total_turns"] for r in active_list) / len(active_list), 1) if active_list else 0.0,
+                "avg_active_days": round(sum(r["active_days"] for r in active_list) / len(active_list), 1) if active_list else 0.0,
+            },
+            "non_users": {
+                "count": len(non_list),
+                "with_kpi_count": len(non_kpis),
+                "avg_kpi": non_avg_kpi,
+                "avg_delta": non_avg_delta,
+            },
+            "kpi_gap": kpi_gap,
+            "delta_gap": delta_gap,
+            "matched_users_total": len(matched_usage_users),
+            "unmatched_usage_turns": unmatched_usage_turns,
+        },
+        "by_role": by_role,
+        "employees": page_rows,
+        "total_employees_filtered": total_filtered,
+        "page": page,
+        "limit": limit,
+        "filter_options": {
+            "months": available_months,
+            "roles": sorted(role_set),
+            "pulau": sorted(pulau_set),
+            "regional": sorted(regional_set),
+        },
+    }
+
+
+@router.get("/logs/kpi-impact", summary="Compare KPI performance of Active AI Trainer users vs Non-Users per Role")
+async def get_kpi_impact(
+    month: str | None = Query(default="ALL", description="YYYY-MM for monthly comparison, LATEST, or ALL for YTD"),
+    role: str | None = Query(default=None),
+    pulau: str | None = Query(default=None),
+    regional: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    status: str = Query(default="ALL"),
+    page: int = Query(default=1, ge=1),
+    limit: int = Query(default=25, ge=1, le=100),
+    refresh: bool = Query(default=False),
+    _=Depends(verify_api_key),
+) -> Dict[str, Any]:
+    bypass_cache = refresh if isinstance(refresh, bool) else False
+    sig = hashlib.sha1(
+        "|".join([
+            str(month or "ALL"),
+            str(role or "ALL"),
+            str(pulau or "ALL"),
+            str(regional or "ALL"),
+            str(search or ""),
+            str(status or "ALL").upper(),
+            str(page),
+            str(limit),
+        ]).encode()
+    ).hexdigest()[:16]
+    cache_key = f"cag:admin:kpi_impact:v1:{sig}"
+    if not bypass_cache:
+        cached = await _get_cached_logs_response(cache_key)
+        if cached is not None:
+            return cached
+
+    payload = await _compute_kpi_impact_data(
+        month=month,
+        role=role,
+        pulau=pulau,
+        regional=regional,
+        search=search,
+        status=status,
+        page=page,
+        limit=limit,
+        include_all_employees=False,
+    )
+    await _set_cached_logs_response(cache_key, payload)
+    return payload
+
+
+@router.get("/logs/kpi-impact/export", summary="Export KPI Impact (Active Users vs Non-Users) as CSV")
+async def export_kpi_impact_csv(
+    month: str | None = Query(default="ALL"),
+    role: str | None = Query(default=None),
+    pulau: str | None = Query(default=None),
+    regional: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    status: str = Query(default="ALL"),
+    _=Depends(verify_api_key),
+):
+    data = await _compute_kpi_impact_data(
+        month=month,
+        role=role,
+        pulau=pulau,
+        regional=regional,
+        search=search,
+        status=status,
+        include_all_employees=True,
+    )
+    today_str = datetime.now(_WIB_TZ).strftime("%Y-%m-%d")
+    period_tag = str(data["selected_month"] or "all").replace("/", "-")
+
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.writer(buf)
+    writer.writerow([
+        "Period",
+        "NIK / Username",
+        "Full Name",
+        "Role",
+        "Branch Point",
+        "Area",
+        "Regional",
+        "Pulau",
+        "AI Trainer Status",
+        "Total Turns",
+        "Active Days",
+        "Prev KPI Score (%)",
+        "Current KPI Score (%)",
+        "Delta KPI (pts)",
+    ])
+    for emp in data["employees"]:
+        writer.writerow([
+            data["selected_month"],
+            emp["username"],
+            emp["full_name"],
+            emp["role"],
+            emp["point"],
+            emp["area"],
+            emp["regional"],
+            emp["pulau"],
+            "Active User" if emp["is_active"] else "Non-User",
+            emp["total_turns"],
+            emp["active_days"],
+            "" if emp["prev_kpi_score"] is None else f"{emp['prev_kpi_score']:.2f}",
+            "" if emp["kpi_score"] is None else f"{emp['kpi_score']:.2f}",
+            "" if emp["kpi_delta"] is None else f"{emp['kpi_delta']:+.2f}",
+        ])
+    csv_bytes = buf.getvalue().encode("utf-8")
+    return StreamingResponse(
+        iter([csv_bytes]),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="kpi_impact_{period_tag}_{today_str}.csv"'
+        },
+    )
+
+
 @router.get("/kb", summary="Get active KB text")
 async def get_active_kb(
     _=Depends(verify_api_key),

@@ -354,3 +354,84 @@ async def test_dashboard_export_streams_logs_csv(monkeypatch):
     assert "Timestamp,User ID,NIK / Username" in csv_text
     assert "apa itu par?" in csv_text
     assert "Budi" in csv_text
+
+
+@pytest.mark.asyncio
+async def test_kpi_impact_compares_active_vs_non_users_per_role_and_delta(monkeypatch):
+    async def fake_run_one(sql, params=None):
+        if "FROM branch_data" in sql:
+            return Result(all=[])
+        if "FROM user_kpi_data" in sql:
+            return Result(all=[
+                ("NIK001", "Budi Santoso", "BP", "bandung", "2026-11", {"Skor KPI": "92%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
+                ("NIK002", "Ani Wijaya", "BP", "bandung", "2026-11", {"Skor KPI": "80%", "point": "Bandung", "area": "Jabar 1", "regional": "Jawa Barat", "pulau": "Jawa"}),
+                ("NIK003", "Dedi Pratama", "BM", "medan", "2026-11", {"Skor KPI": "88%", "point": "Medan", "area": "Sumut 1", "regional": "Sumatera Utara", "pulau": "Sumatera"}),
+            ])
+        if "FROM user_kpi_history" in sql:
+            return Result(all=[
+                ("NIK001", "Budi Santoso", "2026", "trend", "BP", "bandung", {"scores": {"OCT": "84%", "NOV": "92%"}, "avg_score": "88%"}),
+                ("NIK002", "Ani Wijaya", "2026", "trend", "BP", "bandung", {"scores": {"OCT": "78%", "NOV": "80%"}, "avg_score": "79%"}),
+                # NIK003 missing NOV in history -> should fall back to user_kpi_data 88%
+                ("NIK003", "Dedi Pratama", "2026", "trend", "BM", "medan", {"scores": {"OCT": "85%"}, "avg_score": "85%"}),
+            ])
+        if "FROM agent_logs" in sql:
+            return Result(all=[
+                ("nik001", "budi santoso", "101_budi_fo_bandung", 12, 5),
+                ("nik003", "dedi pratama", "103_dedi_bm_medan", 4, 2),
+            ])
+        raise AssertionError(sql)
+
+    monkeypatch.setattr(admin, "_run_one", fake_run_one)
+    monkeypatch.setattr(admin, "_get_cached_logs_response", lambda key: _async_return(None))
+    monkeypatch.setattr(admin, "_set_cached_logs_response", lambda key, payload: _async_return(None))
+
+    data = await admin.get_kpi_impact(
+        month="2026-11",
+        role=None,
+        pulau=None,
+        regional=None,
+        search=None,
+        status="ALL",
+        page=1,
+        limit=25,
+        refresh=False,
+        _="ok",
+    )
+
+    assert data["selected_month"] == "2026-11"
+    assert data["prev_month"] == "2026-10"
+    assert data["filter_options"]["months"] == ["2026-11", "2026-10"]
+
+    s = data["summary"]
+    assert s["active_users"]["count"] == 2
+    assert s["non_users"]["count"] == 1
+    assert s["active_users"]["avg_kpi"] == 90.0  # (92 + 88) / 2
+    assert s["non_users"]["avg_kpi"] == 80.0
+    assert s["kpi_gap"] == 10.0
+    assert s["active_users"]["avg_delta"] == 5.5  # (+8 + +3) / 2
+    assert s["non_users"]["avg_delta"] == 2.0  # (80 - 78)
+
+    bp_row = next(r for r in data["by_role"] if r["role"] == "BP")
+    assert bp_row["active_avg_kpi"] == 92.0
+    assert bp_row["non_user_avg_kpi"] == 80.0
+    assert bp_row["kpi_gap"] == 12.0
+    assert bp_row["active_avg_delta"] == 8.0
+    assert bp_row["non_user_avg_delta"] == 2.0
+
+    csv_resp = await admin.export_kpi_impact_csv(
+        month="2026-11",
+        role=None,
+        pulau=None,
+        regional=None,
+        search=None,
+        status="ALL",
+        _="ok",
+    )
+    chunks = []
+    async for ch in csv_resp.body_iterator:
+        chunks.append(ch if isinstance(ch, bytes) else ch.encode("utf-8"))
+    csv_text = b"".join(chunks).decode("utf-8-sig")
+    assert "AI Trainer Status,Total Turns,Active Days" in csv_text
+    assert "NIK001,Budi Santoso,BP" in csv_text
+    assert "Active User" in csv_text
+    assert "Non-User" in csv_text
