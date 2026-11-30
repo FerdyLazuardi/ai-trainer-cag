@@ -30,7 +30,9 @@ tests/*
 !tests/test_*.py
 
 # Moodle plugin — managed/deployed separately, not part of the app repo
+plugin/
 plugin_moodle/
+plugin/
 
 # Logs & temporary files
 logs/
