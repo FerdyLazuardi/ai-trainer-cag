@@ -174,6 +174,8 @@ async def sync_history_task() -> dict[str, Any]:
             sched["last_status"] = result.get("status", "unknown")
             sched["last_result"] = result
             await redis.set("cag:history:schedule", json.dumps(sched))
+            if result.get("status") == "success":
+                await redis.set("cag:spreadsheet:version", now_iso)
         except Exception as exc:
             logger.warning(f"Failed to record history sync status to Redis: {exc}")
 

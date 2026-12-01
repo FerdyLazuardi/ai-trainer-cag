@@ -543,7 +543,8 @@ async def _upsert_history_staged(session: AsyncSession, history_list: list[dict]
 async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = "score_trend") -> dict:
     """
     Sync historical KPI / score trend from spreadsheet into user_kpi_history.
-    Scoped upsert by (username, periode, timeframe) — NEVER deletes historical records.
+    Mirrors the spreadsheet 1:1 as the source of truth (upserts incoming records
+    and deletes orphan usernames not present in the complete fetch, guarded by anti-wipe).
     """
     settings = get_settings()
     url = settings.spreadsheet_sync_url
@@ -556,11 +557,13 @@ async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = 
     logger.info(f"Starting historical spreadsheet sync scope={scope} from GAS Web App: {url}")
 
     history_rows: list[dict] = []
+    fetch_complete = False
     try:
         async with httpx.AsyncClient() as client:
             rows, ok = await _fetch_scope_pages(client, url, token, scope)
             if ok and rows:
                 history_rows = rows
+                fetch_complete = True
             else:
                 resp = await client.get(
                     url,
@@ -580,6 +583,8 @@ async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = 
                             or data.get("rows")
                             or []
                         )
+                    if history_rows:
+                        fetch_complete = True
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}".strip(": ")
         logger.error(f"Spreadsheet history fetch aborted: {err_msg}")
@@ -589,13 +594,31 @@ async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = 
         logger.warning(f"Spreadsheet history payload empty for scope={scope}")
         return {"status": "failed", "message": "empty payload"}
 
-    history_updated, _ = await _upsert_history_staged(session, history_rows)
+    history_updated, incoming_keys = await _upsert_history_staged(session, history_rows)
+    incoming_usernames = {k[0] for k in incoming_keys if k[0]}
+
+    history_deleted = 0
+    try:
+        if fetch_complete and incoming_usernames:
+            res = await session.execute(
+                delete(UserKPIHistory).where(UserKPIHistory.username.notin_(incoming_usernames))
+            )
+            history_deleted = int(getattr(res, "rowcount", 0) or 0)
+        elif not fetch_complete:
+            logger.warning("History scope incomplete — skipping orphan delete (anti-wipe)")
+    except Exception as e:
+        logger.warning(f"Failed to delete orphan history rows: {e}")
+
     await session.commit()
-    logger.info(f"Spreadsheet history sync complete for scope={scope}. Updated: {history_updated}")
+    logger.info(
+        f"Spreadsheet history sync complete for scope={scope}. "
+        f"Updated: {history_updated} (deleted: {history_deleted})"
+    )
 
     return {
         "status": "success",
         "scope": scope,
         "history_updated": history_updated,
+        "history_deleted": history_deleted,
     }
 

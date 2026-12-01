@@ -242,6 +242,8 @@ async def test_sync_kpi_history_from_spreadsheet(monkeypatch):
 
     assert result["status"] == "success"
     assert result["history_updated"] == 1
+    assert result["history_deleted"] == 0
+    assert len(session.executed) == 2  # 1 batch upsert + 1 orphan delete
     assert session.committed is True
 
     # Validate that ignored fields (join_date, tenure, status) are stripped
