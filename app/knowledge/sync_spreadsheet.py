@@ -23,6 +23,7 @@ from loguru import logger
 
 from app.config.settings import get_settings
 from app.database.models import UserKPIData, BranchData, UserKPIHistory
+from app.knowledge.sync_courses import _sanitize_http_error
 
 PAGE_LIMIT = 1000
 STAGING_BATCH = 1000
@@ -205,7 +206,7 @@ async def _fetch_scope_pages(
             except Exception as exc:
                 logger.warning(
                     f"Spreadsheet fetch attempt {attempt}/{PAGE_RETRY_COUNT} failed "
-                    f"scope={scope} page={page}: {exc}"
+                    f"scope={scope} page={page}: {_sanitize_http_error(exc)}"
                 )
                 if attempt < PAGE_RETRY_COUNT:
                     await asyncio.sleep(2.0 * attempt)
@@ -262,7 +263,7 @@ async def _fetch_legacy_single(
             data = resp.json()
             break
         except Exception as exc:
-            err = f"{type(exc).__name__}: {exc}".strip(": ")
+            err = _sanitize_http_error(exc)
             logger.warning(f"Failed to fetch spreadsheet data (attempt {attempt}/{PAGE_RETRY_COUNT}): {err}")
             if attempt < PAGE_RETRY_COUNT:
                 await asyncio.sleep(2.0 * attempt)
@@ -397,6 +398,9 @@ async def sync_kpi_from_spreadsheet(session: AsyncSession) -> dict:
     if not url:
         logger.warning("SPREADSHEET_SYNC_URL is not configured. Skipping spreadsheet sync.")
         return {"status": "skipped", "message": "URL not configured"}
+    if not token:
+        logger.warning("SPREADSHEET_SYNC_TOKEN is not configured. Skipping spreadsheet sync.")
+        return {"status": "skipped", "message": "SPREADSHEET_SYNC_TOKEN not configured"}
 
     logger.info(f"Starting paginated spreadsheet sync from GAS Web App: {url}")
 
@@ -553,6 +557,9 @@ async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = 
     if not url:
         logger.warning("SPREADSHEET_SYNC_URL is not configured. Skipping history sync.")
         return {"status": "skipped", "message": "URL not configured"}
+    if not token:
+        logger.warning("SPREADSHEET_SYNC_TOKEN is not configured. Skipping history sync.")
+        return {"status": "skipped", "message": "SPREADSHEET_SYNC_TOKEN not configured"}
 
     logger.info(f"Starting historical spreadsheet sync scope={scope} from GAS Web App: {url}")
 
@@ -586,7 +593,7 @@ async def sync_kpi_history_from_spreadsheet(session: AsyncSession, scope: str = 
                     if history_rows:
                         fetch_complete = True
     except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}".strip(": ")
+        err_msg = _sanitize_http_error(exc)
         logger.error(f"Spreadsheet history fetch aborted: {err_msg}")
         return {"status": "failed", "message": err_msg}
 

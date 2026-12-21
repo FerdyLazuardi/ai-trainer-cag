@@ -72,7 +72,8 @@ async def get_cached_response(
         raw = await redis.get(key)
         if raw:
             data = json.loads(raw)
-            logger.info("Redis Exact Cache HIT", query=query[:60], course_id=course_id, namespace=cache_namespace)
+            from app.utils.pii import redact_pii
+            logger.info("Redis Exact Cache HIT", query=(redact_pii(query) or "")[:60], course_id=course_id, namespace=cache_namespace)
             await _log_cache_event(
                 hit=True, course_id=course_id, score=1.0,
                 query=query, namespace=cache_namespace,
@@ -81,7 +82,8 @@ async def get_cached_response(
     except Exception as exc:
         logger.warning("Redis cache GET failed", error=str(exc))
 
-    logger.debug("Cache MISS", query=query[:60], course_id=course_id, namespace=cache_namespace)
+    from app.utils.pii import redact_pii
+    logger.debug("Cache MISS", query=(redact_pii(query) or "")[:60], course_id=course_id, namespace=cache_namespace)
     return None
 
 

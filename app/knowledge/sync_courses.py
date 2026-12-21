@@ -6,6 +6,7 @@ and cleans up any courses that are no longer active or deleted.
 """
 
 import re
+from urllib.parse import urlparse
 import httpx
 from loguru import logger
 from sqlalchemy import delete
@@ -14,6 +15,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import get_settings
 from app.database.models import CourseCatalog
+
+_ALLOWED_COURSE_HOSTS = {"academy.amartha.com", "amarthapedia-staging.lifeatamartha.com"}
+_URL_CTRL_RE = re.compile(r"[\x00-\x20\x7f]")
+
+
+def _sanitize_http_error(exc: Exception) -> str:
+    """Format an HTTP/sync error without exposing query parameters (e.g. ?token=)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        req_url = urlparse(str(exc.request.url)) if exc.request else None
+        target = f"{req_url.scheme}://{req_url.netloc}{req_url.path}" if req_url else "upstream"
+        return f"HTTPStatusError: HTTP {exc.response.status_code} from {target}"
+    if isinstance(exc, httpx.RequestError):
+        req_url = urlparse(str(exc.request.url)) if exc.request else None
+        target = f"{req_url.scheme}://{req_url.netloc}{req_url.path}" if req_url else "upstream"
+        return f"{type(exc).__name__}: request failed for {target}"
+    return f"{type(exc).__name__}"
+
+
+def _validate_course_url(raw_url: str, course_id: int, extra_hosts: set[str] | None = None) -> str:
+    """Ensure course URLs use https on an allowlisted LMS host with no control chars."""
+    canonical = f"https://academy.amartha.com/course/view.php?id={course_id}"
+    candidate = (raw_url or "").strip()
+    if not candidate or _URL_CTRL_RE.search(candidate):
+        return canonical
+    parsed = urlparse(candidate)
+    allowed = _ALLOWED_COURSE_HOSTS | (extra_hosts or set())
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() not in allowed:
+        return canonical
+    return candidate
 
 
 async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
@@ -95,7 +125,7 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
                         "url": url_val,
                     })
     except Exception as exc:
-        err = f"{type(exc).__name__}: {exc}".strip(": ")
+        err = _sanitize_http_error(exc)
         logger.error(f"Failed to fetch course data: {err}")
         return {"status": "failed", "message": err}
 
@@ -103,6 +133,9 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
         logger.warning("Course catalog payload empty — skipping sync to avoid wipe")
         return {"status": "failed", "message": "empty payload"}
 
+    _moodle_url = getattr(settings, "moodle_api_url", "")
+    moodle_host = (urlparse(_moodle_url).hostname or "").lower() if _moodle_url else ""
+    extra_hosts = {moodle_host} if moodle_host else set()
     deduped_courses: dict[int, dict] = {}
 
     for row in courses_list:
@@ -135,8 +168,7 @@ async def sync_courses_from_spreadsheet(session: AsyncSession) -> dict:
         fullname = str(row.get("fullname") or row.get("title") or "").strip()
         category = str(row.get("category") or "").strip()
 
-        if not url:
-            url = f"https://academy.amartha.com/course/view.php?id={course_id}"
+        url = _validate_course_url(url, course_id, extra_hosts=extra_hosts)
 
         if not fullname:
             continue

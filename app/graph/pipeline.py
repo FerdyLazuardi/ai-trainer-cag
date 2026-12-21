@@ -407,29 +407,38 @@ def _get_course_cache_lock() -> asyncio.Lock:
     return _course_cache_lock
 
 
-async def _load_course_names() -> list[str]:
-    """Distinct TOPIC labels from the active CAG KB pack, TTL-cached (10min)."""
+async def _load_course_names(user_role: str | None = None) -> list[str]:
+    """Distinct TOPIC labels from the active CAG KB pack, filtered by role and TTL-cached."""
     import time as _time
 
+    role_key = (user_role or "NONE").strip().upper() or "NONE"
     now = _time.time()
-    if now < _course_cache["expires_at"] and _course_cache["courses"]:
-        return _course_cache["courses"]
+    cached_by_role = _course_cache.setdefault("by_role", {})
+    if now < _course_cache["expires_at"] and role_key in cached_by_role:
+        return cached_by_role[role_key]
 
     lock = _get_course_cache_lock()
     async with lock:
         now = _time.time()
-        if now < _course_cache["expires_at"] and _course_cache["courses"]:
-            return _course_cache["courses"]
+        cached_by_role = _course_cache.setdefault("by_role", {})
+        if now < _course_cache["expires_at"] and role_key in cached_by_role:
+            return cached_by_role[role_key]
 
         try:
             cag_kb_text = await _load_active_cag_kb_text()
-            courses = extract_kb_topics(cag_kb_text) if cag_kb_text else []
+            if cag_kb_text:
+                filtered_kb = _filter_kb_by_role(cag_kb_text, role_key)
+                courses = extract_kb_topics(filtered_kb)
+            else:
+                courses = []
         except Exception as exc:
             logger.warning(f"Topic-name load failed: {exc}")
             return []
 
-        _course_cache["courses"] = courses
-        _course_cache["expires_at"] = now + _COURSE_CACHE_TTL_SECONDS
+        if now >= _course_cache["expires_at"]:
+            cached_by_role.clear()
+            _course_cache["expires_at"] = now + _COURSE_CACHE_TTL_SECONDS
+        cached_by_role[role_key] = courses
         return courses
 
 
@@ -656,8 +665,8 @@ async def _execute_course_search_tool(query: str) -> str:
                 ])
             return json.dumps({"result": "not_found", "message": f"Tidak ditemukan kelas aktif untuk topik '{q}' di katalog Amarthapedia."})
     except Exception as exc:
-        logger.warning(f"Failed to execute search_courses tool: {exc}")
-        return json.dumps({"error": str(exc), "courses": []})
+        logger.warning(f"Failed to execute search_courses tool: {type(exc).__name__}: {exc}")
+        return json.dumps({"error": "tool_execution_failed", "courses": []})
 
 
 KPI_HISTORY_TOOL: dict[str, Any] = {
@@ -700,25 +709,28 @@ async def _execute_kpi_history_tool(
     from app.database.models import UserKPIHistory
     from sqlalchemy import select, desc
 
-    user_nik = (username or "").strip()
+    user_nik = (username or "").replace("\x00", "").strip()
     if not user_nik:
         return json.dumps({
             "result": "unauthenticated",
             "message": "NIK pengguna tidak terdeteksi dalam sesi chat.",
         })
 
+    _ALLOWED_TIMEFRAMES = {"", "all", "semua", "monthly", "weekly", "trend"}
     try:
         async with AsyncSessionLocal() as session:
             stmt = select(UserKPIHistory).where(UserKPIHistory.username == user_nik)
 
-            tf_clean = str(timeframe or "").strip().lower()
+            tf_clean = str(timeframe or "").replace("\x00", "").strip().lower()
+            if tf_clean not in _ALLOWED_TIMEFRAMES:
+                return json.dumps({"error": "invalid_timeframe", "history": []})
             if tf_clean and tf_clean not in ("all", "semua"):
                 if tf_clean in ("monthly", "trend"):
                     stmt = stmt.where(UserKPIHistory.timeframe.in_(["trend", "monthly"]))
                 else:
                     stmt = stmt.where(UserKPIHistory.timeframe == tf_clean)
 
-            p_clean = str(period or "").strip()
+            p_clean = str(period or "").replace("\x00", "").strip()
             import re
             year_match = re.search(r"\b(20\d{2})\b", p_clean)
             if year_match:
@@ -766,8 +778,8 @@ async def _execute_kpi_history_tool(
                 "history": records,
             }, ensure_ascii=False)
     except Exception as exc:
-        logger.warning(f"Failed to execute get_kpi_history tool: {exc}")
-        return json.dumps({"error": str(exc), "history": []})
+        logger.warning(f"Failed to execute get_kpi_history tool: {type(exc).__name__}: {exc}")
+        return json.dumps({"error": "tool_execution_failed", "history": []})
 
 
 @lru_cache(maxsize=64)
@@ -859,10 +871,10 @@ _KB_VERSION_RE = re.compile(r'<knowledge_base\s+([^>]*?)>')
 
 def _filter_inner_role_blocks(text: str, role: str) -> str:
     """Filter inner <role_block roles="..."> and <!-- role: ... --> blocks inside text."""
-    if not text or not role:
+    if not text:
         return text
-        
-    role = role.upper().strip()
+
+    norm_role = (role or "").upper().strip()
 
     # 1. Handle <role_block roles="...">...</role_block>
     def _replace_role_block(m: re.Match) -> str:
@@ -871,7 +883,7 @@ def _filter_inner_role_blocks(text: str, role: str) -> str:
         match = _ROLES_ATTR_Q_RE.search(attrs)
         if match:
             block_roles = [r.strip().upper() for r in match.group(1).split(",")]
-            if role in ("ALL", "HO") or "ALL" in block_roles or role in block_roles:
+            if norm_role == "HO" or "ALL" in block_roles or (norm_role and norm_role in block_roles):
                 return content.strip()
             return ""
         return content.strip()
@@ -883,7 +895,7 @@ def _filter_inner_role_blocks(text: str, role: str) -> str:
         roles_str = m.group(1)
         content = m.group(2)
         block_roles = [r.strip().upper() for r in roles_str.split(",")]
-        if role in ("ALL", "HO") or "ALL" in block_roles or role in block_roles:
+        if norm_role == "HO" or "ALL" in block_roles or (norm_role and norm_role in block_roles):
             return content.strip()
         return ""
 
@@ -892,10 +904,10 @@ def _filter_inner_role_blocks(text: str, role: str) -> str:
 
 
 def _filter_kb_by_role(kb_text: str, user_role: str) -> str:
-    if not kb_text or not user_role:
+    if not kb_text:
         return kb_text
-    
-    role = user_role.upper().strip()
+
+    role = (user_role or "NONE").upper().strip() or "NONE"
     kb_key: str | int = (
         _active_kb_cache["hash"]
         if (_active_kb_cache.get("hash") and kb_text is _active_kb_cache.get("content"))
@@ -1125,7 +1137,7 @@ async def _build_generate_messages(state: CAGState) -> tuple[list, str]:
     topics_section = ""
     if intent == "TOPIC_LIST":
         try:
-            course_names = await _load_course_names()
+            course_names = await _load_course_names(resolve_user_role(user_context))
         except Exception:
             course_names = []
         topics_section = (

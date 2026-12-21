@@ -16,14 +16,16 @@ _pool: aioredis.ConnectionPool | None = None
 
 
 def _create_pool() -> aioredis.ConnectionPool:
-    return aioredis.ConnectionPool.from_url(
-        settings.redis_url,
-        max_connections=settings.redis_max_connections,
-        decode_responses=True,
-        socket_connect_timeout=5,
-        socket_timeout=5,
-        retry_on_timeout=True,
-    )
+    kwargs: dict[str, Any] = {
+        "max_connections": settings.redis_max_connections,
+        "decode_responses": True,
+        "socket_connect_timeout": 5,
+        "socket_timeout": 5,
+        "retry_on_timeout": True,
+    }
+    if settings.redis_ssl:
+        kwargs["ssl_cert_reqs"] = "required"
+    return aioredis.ConnectionPool.from_url(settings.redis_url, **kwargs)
 
 
 @lru_cache(maxsize=1)

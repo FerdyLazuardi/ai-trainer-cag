@@ -834,7 +834,7 @@ function showIntro() {
     welcome.className = "animate__animated animate__fadeIn animate__faster";
     welcome.innerHTML = `
         <div style="text-align: center; padding: 20px 0;">
-            <h2 class="ava-welcome-title">${getGreeting()}, ${nama}</h2>
+            <h2 class="ava-welcome-title">${_esc(getGreeting())}, ${_esc(nama)}</h2>
             <p class="ava-welcome-subtitle">Ada yang bisa aku bantu hari ini?</p>
         </div>
     `;
@@ -1031,37 +1031,87 @@ function removeTyping() {
 // Configure marked for safe, clean rendering
 marked.setOptions({ breaks: true, gfm: true });
 
+const _SAFE_MD_TAGS = new Set([
+    "p", "br", "strong", "b", "em", "i", "u", "s", "del", "code", "pre",
+    "blockquote", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "table", "thead", "tbody", "tr", "th", "td", "a", "span", "div",
+]);
+const _DROP_MD_SUBTREE_TAGS = new Set([
+    "script", "style", "noscript", "iframe", "object", "embed", "svg",
+    "math", "form", "input", "button", "select", "textarea", "base",
+    "link", "meta", "area", "template",
+]);
+const _SAFE_PROTOCOLS = new Set(["https:", "http:", "mailto:"]);
+
+function _sanitizeSafeHref(rawHref) {
+    const cleaned = String(rawHref || "").replace(/[\u0000-\u0020\u007f]+/g, "");
+    if (!cleaned) return null;
+    try {
+        const parsed = new URL(cleaned, window.location.origin);
+        if (!_SAFE_PROTOCOLS.has(parsed.protocol)) return null;
+        if (cleaned.startsWith("#") || cleaned.startsWith("/")) return cleaned;
+        return parsed.href;
+    } catch {
+        return null;
+    }
+}
+
+function _appendSanitizedNode(src, destParent) {
+    if (src.nodeType === Node.TEXT_NODE) {
+        destParent.appendChild(document.createTextNode(src.nodeValue || ""));
+        return;
+    }
+    if (src.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = src.tagName.toLowerCase();
+    if (_DROP_MD_SUBTREE_TAGS.has(tag)) return;
+
+    if (!_SAFE_MD_TAGS.has(tag)) {
+        for (const child of src.childNodes) {
+            _appendSanitizedNode(child, destParent);
+        }
+        return;
+    }
+
+    const cleanEl = document.createElement(tag);
+    if (tag === "a") {
+        const safeHref = _sanitizeSafeHref(src.getAttribute("href"));
+        if (safeHref) {
+            cleanEl.setAttribute("href", safeHref);
+            cleanEl.setAttribute("target", "_blank");
+            cleanEl.setAttribute("rel", "noopener noreferrer");
+        }
+    }
+    const title = src.getAttribute("title");
+    if (title) cleanEl.setAttribute("title", title);
+    if (tag === "th" || tag === "td") {
+        const cs = src.getAttribute("colspan");
+        const rs = src.getAttribute("rowspan");
+        if (cs && /^\d{1,2}$/.test(cs)) cleanEl.setAttribute("colspan", cs);
+        if (rs && /^\d{1,2}$/.test(rs)) cleanEl.setAttribute("rowspan", rs);
+    }
+    if (tag === "code") {
+        const cls = src.getAttribute("class") || "";
+        const safeLang = cls.split(/\s+/).find(c => /^language-[a-zA-Z0-9_+-]{1,24}$/.test(c));
+        if (safeLang) cleanEl.setAttribute("class", safeLang);
+    }
+
+    for (const child of src.childNodes) {
+        _appendSanitizedNode(child, cleanEl);
+    }
+    destParent.appendChild(cleanEl);
+}
+
 function sanitizeRenderedMarkdown(html) {
-    const template = document.createElement("template");
-    template.innerHTML = html || "";
-    template.content
-        .querySelectorAll("script, iframe, object, embed, link, meta, style")
-        .forEach(node => node.remove());
-    template.content.querySelectorAll("*").forEach(el => {
-        [...el.attributes].forEach(attr => {
-            const name = attr.name.toLowerCase();
-            const value = (attr.value || "").trim().replace(/\s+/g, "").toLowerCase();
-            const isUrlAttr = name === "href" || name === "src" || name === "xlink:href";
-            if (
-                name.startsWith("on") ||
-                name === "srcdoc" ||
-                (isUrlAttr && /^(javascript|data):/.test(value))
-            ) {
-                el.removeAttribute(attr.name);
-            }
-        });
-    });
-    return template.innerHTML;
+    const parsed = new DOMParser().parseFromString(html || "", "text/html");
+    const wrapper = document.createElement("div");
+    for (const child of parsed.body.childNodes) {
+        _appendSanitizedNode(child, wrapper);
+    }
+    return wrapper.innerHTML;
 }
 
 function renderMarkdownSafe(text) {
-    const tempDiv = document.createElement("div");
-    tempDiv.innerHTML = sanitizeRenderedMarkdown(marked.parse(text || ""));
-    tempDiv.querySelectorAll("a").forEach(link => {
-        link.setAttribute("target", "_blank");
-        link.setAttribute("rel", "noopener noreferrer");
-    });
-    return tempDiv.innerHTML;
+    return sanitizeRenderedMarkdown(marked.parse(text || ""));
 }
 
 // ============================================================

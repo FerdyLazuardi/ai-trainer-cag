@@ -29,20 +29,31 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _MD_EMPH_RE = re.compile(r"[*_`~]+")
 
 
+_SAFE_ROLE_RE = re.compile(r"^[A-Z0-9_-]{1,24}$")
+_DOC_FRAMING_TAG_RE = re.compile(r"<(/?)(doc)\b", re.IGNORECASE)
+
+
 def _extract_roles(content: str) -> list[str]:
+    raw_roles: list[str] = []
     # Match: <!-- roles: HO, HMB, AM, RM -->
     match = _ROLES_COMMENT_RE.search(content)
     if match:
-        return [r.strip().upper() for r in match.group(1).split(",")]
-    
-    # Check frontmatter:
-    # roles: [BP, BM]
-    # roles: BP, BM
-    match_fm = _ROLES_FM_RE.search(content)
-    if match_fm:
-        return [r.strip().upper() for r in match_fm.group(1).split(",")]
-        
-    return ["ALL"]
+        raw_roles = [r.strip().upper() for r in match.group(1).split(",")]
+    else:
+        # Check frontmatter:
+        # roles: [BP, BM]
+        # roles: BP, BM
+        match_fm = _ROLES_FM_RE.search(content)
+        if match_fm:
+            raw_roles = [r.strip().upper() for r in match_fm.group(1).split(",")]
+
+    valid = [r for r in raw_roles if _SAFE_ROLE_RE.match(r)]
+    return valid if valid else ["ALL"]
+
+
+def _neutralize_doc_tags(content: str) -> str:
+    """Prevent untrusted markdown from breaking out of <doc> XML framing."""
+    return _DOC_FRAMING_TAG_RE.sub(r"&lt;\1\2", content)
 
 
 class KBService:
@@ -95,7 +106,8 @@ def assemble_kb_pack(docs: Sequence[MoodleMarkdownFile]) -> KBPack:
     lines.extend(["</kb_index>", ""])
 
     for i, doc in enumerate(canonical, 1):
-        roles_str = ",".join(cast(list[str], doc["roles"]))
+        roles_str = html.escape(",".join(cast(list[str], doc["roles"])), quote=True)
+        safe_content = _neutralize_doc_tags(str(doc["content"]))
         lines.extend(
             [
                 (
@@ -104,7 +116,7 @@ def assemble_kb_pack(docs: Sequence[MoodleMarkdownFile]) -> KBPack:
                     f'file="{html.escape(str(doc["filename"]), quote=True)}" '
                     f'roles="{roles_str}">'
                 ),
-                str(doc["content"]),
+                safe_content,
                 "</doc>",
             ]
         )

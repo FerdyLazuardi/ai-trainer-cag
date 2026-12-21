@@ -1,7 +1,9 @@
 """
 JWT Authentication logic for validating tokens issued by Moodle LMS.
 """
+import ipaddress
 import jwt
+import secrets
 import time
 from typing import Optional
 from fastapi import Depends, HTTPException, status, Request
@@ -103,15 +105,26 @@ async def get_current_user(
     if not user:
         assert credentials is not None
         token = credentials.credentials
+        await _check_brute_force_throttle(request)
 
-        # Verify HMAC-SHA256 JWT locally first (<0.05ms CPU) so valid requests
-        # skip the Redis brute-force ZSET round-trip completely.
+        # Verify HMAC-SHA256 JWT locally.
         try:
+            require_claims = ["exp", "iat", "user_id"]
+            decode_kwargs: dict = {
+                "algorithms": [settings.jwt_algorithm],
+            }
+            if settings.jwt_issuer:
+                decode_kwargs["issuer"] = settings.jwt_issuer
+                require_claims.append("iss")
+            if settings.jwt_audience:
+                decode_kwargs["audience"] = settings.jwt_audience
+                require_claims.append("aud")
+            decode_kwargs["options"] = {"require": require_claims}
+
             payload = jwt.decode(
                 token,
                 settings.jwt_secret,
-                algorithms=[settings.jwt_algorithm],
-                options={"require": ["exp", "iat", "user_id"]},
+                **decode_kwargs,
             )
             raw_user_id = payload.get("user_id")
             user_id: str = str(raw_user_id) if raw_user_id is not None else ""
@@ -143,7 +156,6 @@ async def get_current_user(
             )
         except (jwt.ExpiredSignatureError, jwt.InvalidTokenError, ValueError, Exception) as e:
             logger.warning(f"Auth rejected: {type(e).__name__}: {e}")
-            await _check_brute_force_throttle(request)
             await _record_auth_failure(request)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -199,18 +211,31 @@ async def get_admin_or_jwt_user(
 ) -> User:
     """
     Allow authentication via X-API-Key (admin portal / worker / scripts) OR
-    Moodle JWT Bearer token.
+    an admin-role JWT Bearer token.
     """
-    import secrets
+    await _check_brute_force_throttle(request)
     api_key = request.headers.get("x-api-key") or request.headers.get("X-API-Key")
-    if api_key and settings.admin_api_key and secrets.compare_digest(api_key, settings.admin_api_key):
-        return User(
-            user_id="admin",
-            role="admin",
-            username="admin",
-            fullname="System Administrator",
+    if api_key is not None:
+        if api_key and settings.admin_api_key and secrets.compare_digest(api_key, settings.admin_api_key):
+            return User(
+                user_id="admin",
+                role="admin",
+                username="admin",
+                fullname="System Administrator",
+            )
+        await _record_auth_failure(request)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid API Key",
         )
-    return await get_current_user(request, credentials)
+
+    user = await get_current_user(request, credentials)
+    if user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
+    return user
 
 
 # ── Brute-force throttle (H-7) ───────────────────────────────────────────────
@@ -218,12 +243,29 @@ _BRUTE_FORCE_WINDOW_SECONDS = 60
 _BRUTE_FORCE_MAX_FAILURES = 30
 
 
+def _parse_valid_ip(candidate: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(candidate.strip()))
+    except ValueError:
+        return None
+
+
 def _client_ip(request: Request) -> str:
-    """Resolve the real client IP, honoring X-Forwarded-For first hop."""
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+    """Resolve client IP, trusting proxy headers only from configured proxies."""
+    peer_host = request.client.host if request.client else ""
+    trusted = {ip.strip() for ip in (settings.trusted_proxy_ips or []) if ip.strip()}
+    if peer_host and peer_host in trusted:
+        cf_ip = _parse_valid_ip(request.headers.get("cf-connecting-ip", ""))
+        if cf_ip:
+            return cf_ip
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd:
+            # Walk right-to-left to skip trusted proxy hops and avoid client spoofing.
+            for raw_hop in reversed(fwd.split(",")):
+                parsed = _parse_valid_ip(raw_hop)
+                if parsed and parsed not in trusted:
+                    return parsed
+    return _parse_valid_ip(peer_host) or "unknown"
 
 
 async def _check_brute_force_throttle(request: Request) -> None:
@@ -240,7 +282,7 @@ async def _check_brute_force_throttle(request: Request) -> None:
         results = await pipe.execute()
         n = results[1]
         if n > _BRUTE_FORCE_MAX_FAILURES:
-            logger.warning(f"Brute-force throttle engaged for IP {ip} (n={n})")
+            logger.warning(f"Brute-force throttle engaged for IP {ip!r} (n={n})")
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Too many failed authentication attempts. Please retry shortly.",
@@ -249,7 +291,13 @@ async def _check_brute_force_throttle(request: Request) -> None:
     except HTTPException:
         raise
     except Exception as e:
-        logger.warning(f"Brute-force throttle check failed (allowing): {e}")
+        logger.warning(f"Brute-force throttle check failed: {type(e).__name__}: {e}")
+        if settings.app_env == "production":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentication service temporarily unavailable.",
+                headers={"Retry-After": "5"},
+            ) from e
 
 
 async def _record_auth_failure(request: Request) -> None:

@@ -20,12 +20,24 @@ def _redact_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 _VALID_LOG_COLS = {c.name for c in AgentLog.__table__.columns}
+_STRING_COL_LENGTHS: dict[str, int] = {}
+for _col in AgentLog.__table__.columns:
+    _col_len = getattr(_col.type, "length", None)
+    if isinstance(_col_len, int) and _col_len > 0:
+        _STRING_COL_LENGTHS[_col.name] = _col_len
 
 
 def _clean_row(log_data: Dict[str, Any]) -> Dict[str, Any]:
-    cleaned = {k: v for k, v in log_data.items() if k in _VALID_LOG_COLS}
-    if "or_provider" in cleaned and isinstance(cleaned["or_provider"], str):
-        cleaned["or_provider"] = cleaned["or_provider"][:64]
+    cleaned: Dict[str, Any] = {}
+    for k, v in log_data.items():
+        if k not in _VALID_LOG_COLS:
+            continue
+        if isinstance(v, str):
+            v = v.replace("\x00", "")
+            max_len = _STRING_COL_LENGTHS.get(k)
+            if max_len and len(v) > max_len:
+                v = v[:max_len]
+        cleaned[k] = v
     return cleaned
 
 

@@ -208,12 +208,21 @@ async def sync_ltm_task(conversation_id: str, user_id: str) -> dict[str, Any]:
         return {"status": "skipped", "reason": "ltm_disabled"}
 
     from langchain_core.messages import HumanMessage
-    from app.agents.conversation_state import get_history_and_summary
+    from app.agents.conversation_state import _conv_key, get_history_and_summary
     from app.database.models import UserLTMMemory
     from app.database.postgres import AsyncSessionLocal
     from app.database.redis_client import get_redis_client
 
     redis = get_redis_client()
+    stored_owner = await redis.hget(_conv_key(conversation_id), "owner")
+    if not stored_owner or str(stored_owner) != str(user_id):
+        logger.warning(
+            "Skipping LTM sync due to owner mismatch",
+            conversation_id=conversation_id,
+            expected_user_id=user_id,
+            stored_owner=stored_owner,
+        )
+        return {"status": "skipped", "reason": "owner_mismatch"}
     history, stm_summary = await get_history_and_summary(redis, conversation_id)
 
     if not history and not stm_summary:
@@ -298,6 +307,11 @@ async def prune_agent_logs_cron_task() -> dict[str, Any]:
 
 async def startup(ctx: dict):
     setup_logging(debug=settings.app_debug)
+    if settings.app_env == "production" and len(settings.streaq_signing_secret or "") < 32:
+        raise RuntimeError(
+            "STREAQ_SIGNING_SECRET must be set (>= 32 chars) in production "
+            "to prevent unsigned pickle task deserialization."
+        )
     logger.info("CAG worker starting")
 
 

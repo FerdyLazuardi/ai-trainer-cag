@@ -30,6 +30,8 @@ from app.config.settings import get_settings
 
 _settings = get_settings()
 _pipeline_sem: asyncio.Semaphore = asyncio.Semaphore(_settings.max_concurrent_pipelines)
+_MAX_CONCURRENT_PER_USER = 3
+_user_active_slots: dict[str, int] = {}
 
 # Pipeline semaphore is in-process. Scaling to multiple uvicorn workers
 # (--workers 2 or more) would multiply the effective concurrency gate
@@ -50,66 +52,42 @@ def _release_slot() -> None:
     _pipeline_sem.release()
 
 
-async def acquire_pipeline_slot() -> asyncio.Semaphore:
+def _acquire_user_slot(user_id: str | None) -> None:
+    if not user_id:
+        return
+    active = _user_active_slots.get(user_id, 0)
+    if active >= _MAX_CONCURRENT_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent requests. Please wait for the active response to finish.",
+            headers={"Retry-After": "3"},
+        )
+    _user_active_slots[user_id] = active + 1
+
+
+def _release_user_slot(user_id: str | None) -> None:
+    if not user_id:
+        return
+    remaining = _user_active_slots.get(user_id, 0) - 1
+    if remaining <= 0:
+        _user_active_slots.pop(user_id, None)
+    else:
+        _user_active_slots[user_id] = remaining
+
+
+async def acquire_pipeline_slot(user_id: str | None = None) -> Callable[[], None]:
     """Acquire one permit for a non-streaming CAG call.
 
-    Returns the semaphore itself; release in a `finally` block:
-
-        sem = await acquire_pipeline_slot()
-        try:
-            ...
-        finally:
-            sem.release()
-
-    Raises HTTP 503 with `Retry-After: 5` if no permit becomes available
-    within `pipeline_acquire_timeout_s` seconds.
+    Returns an idempotent release callable to invoke in a `finally` block.
     """
+    _acquire_user_slot(user_id)
     try:
         await asyncio.wait_for(
             _pipeline_sem.acquire(),
             timeout=_settings.pipeline_acquire_timeout_s,
         )
     except asyncio.TimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="CAG pipeline is at capacity. Please retry shortly.",
-            headers={"Retry-After": "5"},
-        ) from exc
-    return _pipeline_sem
-
-
-async def acquire_pipeline_slot_or_503() -> Callable[[], None]:
-    """Acquire a permit for a streaming CAG call (SSE).
-
-    Returns a synchronous `release` callable that the StreamingResponse
-    generator MUST invoke in its `finally` block, so the permit is held
-    for the entire stream lifetime and released when the stream ends
-    or the client disconnects.
-
-        sem_release = await acquire_pipeline_slot_or_503()
-        async def _stream():
-            try:
-                ...
-                yield "..."
-            finally:
-                sem_release()
-
-    Raises HTTP 503 with `Retry-After: 5` on saturation.
-
-    The returned callable is IDEMPOTENT — it releases exactly one permit on
-    its first call and is a no-op thereafter. This matters because the stream
-    route releases the permit from BOTH a pre-stream `except` (when an await
-    between acquire and the StreamingResponse return raises — 403 ownership,
-    embedding/PG blip in _prepare_cag_context) AND the generator's `finally`.
-    Without per-acquire idempotency one of those paths would over-release the
-    plain semaphore and silently inflate capacity past max_concurrent_pipelines.
-    """
-    try:
-        await asyncio.wait_for(
-            _pipeline_sem.acquire(),
-            timeout=_settings.pipeline_acquire_timeout_s,
-        )
-    except asyncio.TimeoutError as exc:
+        _release_user_slot(user_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="CAG pipeline is at capacity. Please retry shortly.",
@@ -122,6 +100,39 @@ async def acquire_pipeline_slot_or_503() -> Callable[[], None]:
         nonlocal released
         if not released:
             released = True
+            _release_user_slot(user_id)
+            _pipeline_sem.release()
+
+    return _release_once
+
+
+async def acquire_pipeline_slot_or_503(user_id: str | None = None) -> Callable[[], None]:
+    """Acquire a permit for a streaming CAG call (SSE).
+
+    Returns a synchronous idempotent `release` callable that the
+    StreamingResponse generator MUST invoke in its `finally` block.
+    """
+    _acquire_user_slot(user_id)
+    try:
+        await asyncio.wait_for(
+            _pipeline_sem.acquire(),
+            timeout=_settings.pipeline_acquire_timeout_s,
+        )
+    except asyncio.TimeoutError as exc:
+        _release_user_slot(user_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="CAG pipeline is at capacity. Please retry shortly.",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            _release_user_slot(user_id)
             _pipeline_sem.release()
 
     return _release_once

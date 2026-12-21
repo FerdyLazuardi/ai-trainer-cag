@@ -3,14 +3,26 @@ Loguru structured logging configuration.
 Sets up console + JSON file sinks with contextual fields.
 """
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
+
+
+_CONTROL_ESC_TABLE = str.maketrans({"\r": "\\r", "\n": "\\n", "\x1b": "\\x1b"})
+
+
+def _sanitize_console_record(record: Any) -> None:
+    msg = record.get("message")
+    if isinstance(msg, str):
+        record["message"] = msg.translate(_CONTROL_ESC_TABLE)
 
 
 def setup_logging(debug: bool = False) -> None:
     """Configure loguru sinks for the application."""
     logger.remove()
+    logger.configure(patcher=_sanitize_console_record)
 
     log_level = "DEBUG" if debug else "INFO"
 
@@ -47,8 +59,8 @@ def setup_logging(debug: bool = False) -> None:
             pass
         structured_log_path = primary_log_path
     except (PermissionError, OSError):
-        fallback_log_dir = Path(os.environ.get("XDG_CACHE_HOME", "/tmp")) / "cag-lms-agent-logs"
-        fallback_log_dir.mkdir(parents=True, exist_ok=True)
+        fallback_log_dir = Path(tempfile.mkdtemp(prefix="cag-lms-agent-logs-"))
+        os.chmod(fallback_log_dir, 0o700)
         structured_log_path = fallback_log_dir / "app.json"
         logger.warning(
             "Primary log dir not writable, using fallback",

@@ -215,6 +215,14 @@ def create_app() -> FastAPI:
             content={"detail": "Internal server error"},
         )
 
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
+
     from app.api.routes import admin
     app.include_router(chat.router, prefix="/api/v1", tags=["Chat"])
     app.include_router(ingest.router, prefix="/api/v1", tags=["Ingestion"])
@@ -222,7 +230,7 @@ def create_app() -> FastAPI:
 
     import os
     static_dir = os.path.join(os.path.dirname(__file__), "static")
-    if os.path.exists(static_dir):
+    if settings.app_debug and os.path.exists(static_dir):
         app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
     @app.get("/", summary="API Status")

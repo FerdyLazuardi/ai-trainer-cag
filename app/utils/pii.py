@@ -39,9 +39,9 @@ _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Indonesian NPWP: 15-16 digits with dots/dashes (e.g. 01.234.567.8-901.000).
     re.compile(r"\b\d{2}\.\d{3}\.\d{3}\.\d{1}[-\.]\d{3}\.\d{3}\b"),
     re.compile(r"\b\d{15,16}\b"),
-    # Indonesian phone: +62, 62, or 08 prefix, 8-13 more digits with
-    # optional spaces/dashes.
-    re.compile(r"\b(?:\+?62|0)8[\d \-]{7,13}\b"),
+    # Indonesian phone: +62, 62, or 08 prefix (with optional separator after 62),
+    # 8-13 more digits with optional spaces/dashes.
+    re.compile(r"(?<!\w)(?:\+?62[ \-]?|0)8[\d \-]{7,13}\b"),
 )
 
 

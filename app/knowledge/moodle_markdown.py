@@ -2,9 +2,20 @@ import hashlib
 import html
 from collections.abc import Iterable
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import httpx
 from loguru import logger
+
+
+def _is_same_origin(target_url: str, base_url: str) -> bool:
+    t = urlparse(target_url)
+    b = urlparse(base_url)
+    return (
+        t.scheme.lower() in ("http", "https")
+        and t.scheme.lower() == b.scheme.lower()
+        and t.netloc.lower() == b.netloc.lower()
+    )
 
 
 @dataclass(frozen=True)
@@ -51,9 +62,11 @@ async def _pull_with_client(
 
     # 1. Primary: Pull directly from Knowledge Manager local plugin API if installed
     km_endpoint = f"{api_url.rstrip('/')}/local/knowledge_manager/api.php"
+    km_status: int | None = None
     try:
         km_resp = await client.get(km_endpoint, params={"token": token, "include_hidden": 0})
-        if km_resp.status_code == 200:
+        km_status = getattr(km_resp, "status_code", None)
+        if km_status == 200:
             km_data = km_resp.json()
             if isinstance(km_data, dict) and "files" in km_data and isinstance(km_data["files"], list):
                 for item in km_data["files"]:
@@ -77,10 +90,15 @@ async def _pull_with_client(
                 logger.info(f"Successfully pulled {len(docs)} active markdown files from Knowledge Manager plugin API")
                 # Return Knowledge Manager files directly without falling back to old course files!
                 return sorted(docs, key=lambda d: (d.course_id, d.section_name, d.filename))
-        else:
-            logger.warning(f"Knowledge Manager API returned HTTP {km_resp.status_code}: {km_resp.text}")
+        elif km_status is not None and km_status != 404:
+            logger.warning(f"Knowledge Manager API returned HTTP {km_status}")
+            raise RuntimeError(f"Knowledge Manager API failed with HTTP {km_status}")
+    except RuntimeError:
+        raise
     except Exception as err:
-        logger.warning(f"Knowledge Manager API pull error: {err}")
+        logger.warning(f"Knowledge Manager API pull error: {type(err).__name__}")
+        if km_status not in (None, 404):
+            raise
 
     # 2. Fallback: Pull from legacy Moodle course WS (core_course_get_contents) ONLY if Knowledge Manager API is not installed (404)
     logger.info("Falling back to legacy Moodle course WS (core_course_get_contents)...")
@@ -110,6 +128,11 @@ async def _pull_with_client(
                     filename = item.get("filename", "")
                     fileurl = item.get("fileurl", "")
                     if not filename.lower().endswith(".md") or not fileurl:
+                        continue
+                    if not _is_same_origin(fileurl, api_url):
+                        logger.warning(
+                            f"Skipping cross-origin Moodle fileurl for {filename!r} (host mismatch)"
+                        )
                         continue
 
                     file_resp = await client.get(fileurl, params={"token": token})

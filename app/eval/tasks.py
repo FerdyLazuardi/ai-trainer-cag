@@ -17,6 +17,7 @@ from typing import Any
 from loguru import logger
 
 from app.eval.judge import judge_faithfulness
+from app.utils.pii import redact_pii
 
 
 async def _load_active_cag_kb_text() -> str:
@@ -51,9 +52,11 @@ async def eval_turn_task(
             if kb_text:
                 context = [{"text": kb_text}]
 
+        safe_query = redact_pii(query) or ""
+        safe_answer = redact_pii(answer) or ""
         result = await judge_faithfulness(
-            query=query,
-            answer=answer,
+            query=safe_query,
+            answer=safe_answer,
             retrieved_context=context,
         )
     except Exception as exc:
@@ -72,9 +75,9 @@ async def eval_turn_task(
             "Low faithfulness score detected",
             turn_id=turn_id,
             score=round(result.score, 3),
-            unsupported=result.unsupported_claims[:2],
-            reasoning=result.reasoning[:120],
-            query=query[:80],
+            unsupported=[redact_pii(str(c)) for c in result.unsupported_claims[:2]],
+            reasoning=(redact_pii(result.reasoning) or "")[:120],
+            query=(redact_pii(query) or "")[:80],
             intent=intent,
         )
     else:

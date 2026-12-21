@@ -179,6 +179,10 @@ async def append_to_history(
         try:
             async with redis.pipeline(transaction=True) as pipe:
                 await pipe.watch(key)
+                owner = await pipe.hget(key, "owner")
+                if not owner:
+                    await pipe.unwatch()
+                    return 0
                 raw = await pipe.hget(key, "history")
                 try:
                     history = json.loads(raw) if raw else []
@@ -250,6 +254,10 @@ async def _persist_summary_and_trim(
         try:
             async with redis.pipeline(transaction=True) as pipe:
                 await pipe.watch(key)
+                owner = await pipe.hget(key, "owner")
+                if not owner:
+                    await pipe.unwatch()
+                    return
                 raw = await pipe.hget(key, "history")
                 try:
                     cur = json.loads(raw) if raw else []
@@ -424,12 +432,21 @@ async def schedule_afk_sync(
 
 
 async def clear_conversation(redis: Redis, conv_id: str) -> None:
-    """DEL the single HASH key."""
+    """Clear conversation payload fields while preserving owner metadata."""
     if not conv_id:
         return
     _recent_history_len.pop(conv_id, None)
     try:
-        await redis.delete(_conv_key(conv_id))
+        await redis.hdel(
+            _conv_key(conv_id),
+            "history",
+            "summary",
+            "courses",
+            "seen_chunks",
+            "streak",
+            "last_active",
+            "scheduled",
+        )
     except Exception:
         pass
 

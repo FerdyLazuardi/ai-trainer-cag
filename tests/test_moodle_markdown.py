@@ -4,9 +4,10 @@ import pytest
 
 
 class FakeResponse:
-    def __init__(self, payload=None, content=b""):
+    def __init__(self, payload=None, content=b"", status_code=200):
         self.payload = payload
         self.content = content
+        self.status_code = status_code
 
     def raise_for_status(self):
         return None
@@ -27,22 +28,23 @@ class FakeMoodleClient:
                 "id": 20,
                 "name": "Second",
                 "modules": [
-                    {"contents": [{"filename": "b.pdf", "fileurl": "https://files/b.pdf"}]},
-                    {"contents": [{"filename": "b.md", "fileurl": "https://files/b.md"}]},
+                    {"contents": [{"filename": "b.pdf", "fileurl": "https://moodle.test/files/b.pdf"}]},
+                    {"contents": [{"filename": "b.md", "fileurl": "https://moodle.test/files/b.md"}]},
+                    {"contents": [{"filename": "evil.md", "fileurl": "https://evil.test/steal.md"}]},
                 ],
             },
             {
                 "id": 10,
                 "name": "First",
                 "modules": [
-                    {"contents": [{"filename": "a.md", "fileurl": "https://files/a.md"}]},
+                    {"contents": [{"filename": "a.md", "fileurl": "https://moodle.test/files/a.md"}]},
                 ],
             },
         ])
 
     async def get(self, url, params):
         if url.endswith("/local/knowledge_manager/api.php"):
-            return FakeResponse(payload=None)
+            return FakeResponse(payload=None, status_code=404)
         self.downloads.append((url, params))
         return FakeResponse(content=f"# {url}\r\nbody".encode())
 
@@ -64,9 +66,9 @@ async def test_pull_moodle_markdown_downloads_md_files_sorted_and_hashed():
         (7, 10, "a.md"),
         (7, 20, "b.md"),
     ]
-    assert docs[0].content == "# https://files/a.md\nbody"
+    assert docs[0].content == "# https://moodle.test/files/a.md\nbody"
     assert docs[0].content_hash == hashlib.sha256(docs[0].content.encode()).hexdigest()
     assert client.downloads == [
-        ("https://files/b.md", {"token": "secret"}),
-        ("https://files/a.md", {"token": "secret"}),
+        ("https://moodle.test/files/b.md", {"token": "secret"}),
+        ("https://moodle.test/files/a.md", {"token": "secret"}),
     ]

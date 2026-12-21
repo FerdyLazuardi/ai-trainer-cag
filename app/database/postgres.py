@@ -2,7 +2,8 @@
 SQLAlchemy async database engine and session management.
 """
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+import ssl
+from typing import Any, AsyncGenerator
 
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -15,6 +16,10 @@ from app.config.settings import get_settings
 
 settings = get_settings()
 
+_connect_args: dict[str, Any] = {}
+if settings.postgres_ssl:
+    _connect_args["ssl"] = ssl.create_default_context()
+
 engine = create_async_engine(
     settings.postgres_dsn,
     echo=settings.app_debug,
@@ -23,6 +28,7 @@ engine = create_async_engine(
     pool_timeout=settings.postgres_pool_timeout,  # fail fast instead of 30s default hang
     pool_pre_ping=True,       # healthcheck before using a connection
     pool_recycle=3600,        # recycle connections after 1h
+    connect_args=_connect_args,
 )
 
 AsyncSessionLocal = async_sessionmaker(

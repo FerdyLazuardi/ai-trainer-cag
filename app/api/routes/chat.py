@@ -195,8 +195,29 @@ async def _schedule_afk_ltm_sync(conv_id: str, u_id: str) -> None:
 DEV_BYPASS_USER_ID = "dev_user_123"
 
 
-async def _verify_conversation_ownership(conversation_id: str, current_user: User):
+async def _verify_conversation_ownership(
+    conversation_id: str,
+    current_user: User,
+    *,
+    claim_if_unowned: bool = True,
+):
     """Ensure the user owns this conversation before accessing history."""
+    import re as _re
+
+    moodle_prefix = _re.match(r"^(\d+)_", conversation_id or "")
+    if (
+        moodle_prefix
+        and current_user.role != "admin"
+        and current_user.user_id != DEV_BYPASS_USER_ID
+        and moodle_prefix.group(1) != str(current_user.user_id)
+    ):
+        logger.error(
+            "Ownership prefix mismatch 403",
+            conversation_id=conversation_id,
+            current_user_id=current_user.user_id,
+        )
+        raise HTTPException(status_code=403, detail="Not authorized to access this conversation")
+
     redis = get_redis_client()
     conv_key = _cs._conv_key(conversation_id)
     ttl = settings.conversation_ttl_seconds
@@ -234,7 +255,7 @@ async def _verify_conversation_ownership(conversation_id: str, current_user: Use
                 stored_owner=stored_owner,
             )
             raise HTTPException(status_code=403, detail="Not authorized to access this conversation")
-    else:
+    elif claim_if_unowned:
         async with redis.pipeline(transaction=True) as pipe:
             pipe.hsetnx(conv_key, "owner", current_user.user_id)
             pipe.expire(conv_key, ttl)
@@ -472,10 +493,11 @@ async def _run_chat(
     resolved_query = await resolve_numeric_query(request.query, conversation_id)
     from app.graph.pipeline import _apply_glossary
     resolved_query = _apply_glossary(resolved_query)
+    from app.utils.pii import redact_pii
     logger.info(
         "Chat request received",
-        query=request.query[:80],
-        resolved_query=resolved_query[:80] if resolved_query != request.query else None,
+        query=(redact_pii(request.query) or "")[:80],
+        resolved_query=(redact_pii(resolved_query) or "")[:80] if resolved_query != request.query else None,
         conversation_id=conversation_id,
     )
 
@@ -510,7 +532,7 @@ async def _run_chat(
             latency_ms=round(latency_ms, 2),
         )
 
-    _sem = await acquire_pipeline_slot()
+    _sem = await acquire_pipeline_slot(user_id=current_user.user_id)
     try:
         return await _execute_chat_flow(
             request=request,
@@ -522,7 +544,10 @@ async def _run_chat(
             conversation_id=conversation_id,
         )
     finally:
-        _sem.release()
+        if hasattr(_sem, "release"):
+            _sem.release()
+        else:
+            _sem()
 
 
 async def _process_off_scope_status(
@@ -588,10 +613,11 @@ async def _execute_chat_flow(
         )
 
     except asyncio.TimeoutError as exc:
+        from app.utils.pii import redact_pii
         logger.error(
             "Chat pipeline timed out",
             timeout_s=cfg.pipeline_total_timeout_s,
-            query=request.query[:60],
+            query=(redact_pii(request.query) or "")[:60],
             conversation_id=conversation_id,
         )
         raise HTTPException(
@@ -599,7 +625,8 @@ async def _execute_chat_flow(
             detail="The assistant took too long to respond. Please try again.",
         ) from exc
     except Exception as exc:
-        logger.error("CAG pipeline error", error=str(exc), query=request.query[:60])
+        from app.utils.pii import redact_pii
+        logger.error("CAG pipeline error", error=str(exc), query=(redact_pii(request.query) or "")[:60])
         raise HTTPException(status_code=500, detail="CAG pipeline failed") from exc
 
     rewritten_query = result.get("rewritten_query") or resolved_query
@@ -703,7 +730,7 @@ async def get_history(
     current_user: Optional[User] = Depends(get_current_user),
 ) -> list[dict]:
     if current_user:
-        await _verify_conversation_ownership(conversation_id, current_user)
+        await _verify_conversation_ownership(conversation_id, current_user, claim_if_unowned=False)
     return await get_conversation_history(conversation_id)
 
 
@@ -713,7 +740,7 @@ async def delete_history(
     current_user: Optional[User] = Depends(get_current_user),
 ):
     if current_user:
-        await _verify_conversation_ownership(conversation_id, current_user)
+        await _verify_conversation_ownership(conversation_id, current_user, claim_if_unowned=False)
     await clear_conversation_history(conversation_id)
     return {"status": "success", "message": "Conversation history cleared"}
 
@@ -752,13 +779,11 @@ async def list_topics(
 ) -> dict:
     from app.graph.pipeline import _load_course_names, _load_h2_topics, resolve_user_role
     try:
-        user_ctx = {
-            "location": current_user.location if current_user else "",
-            "grade": current_user.grade if current_user else "",
-        }
+        user_ctx = await _build_enriched_user_context(current_user) if current_user else {}
+        resolved_role = resolve_user_role(user_ctx)
         topics, h2_topics = await asyncio.gather(
-            _load_course_names(),
-            _load_h2_topics(resolve_user_role(user_ctx)),
+            _load_course_names(resolved_role),
+            _load_h2_topics(resolved_role),
         )
     except Exception as exc:
         logger.warning(f"/chat/topics load failed: {exc}")
@@ -773,10 +798,7 @@ async def list_sections(
 ) -> dict:
     from app.graph.pipeline import _load_h2_topics, _load_section_map, resolve_user_role
     try:
-        user_ctx = {
-            "location": current_user.location if current_user else "",
-            "grade": current_user.grade if current_user else "",
-        }
+        user_ctx = await _build_enriched_user_context(current_user) if current_user else {}
         resolved_role = resolve_user_role(user_ctx)
         sections, h2_topics = await asyncio.gather(
             _load_section_map(resolved_role),
@@ -822,10 +844,11 @@ async def chat_stream(
     from app.graph.pipeline import _apply_glossary
     resolved_query = _apply_glossary(resolved_query)
     _raw_query_for_cache = resolved_query
+    from app.utils.pii import redact_pii
     logger.info(
         "Stream request received",
-        query=request.query[:80],
-        resolved_query=resolved_query[:80] if resolved_query != request.query else None,
+        query=(redact_pii(request.query) or "")[:80],
+        resolved_query=(redact_pii(resolved_query) or "")[:80] if resolved_query != request.query else None,
         conversation_id=conversation_id,
     )
 
@@ -864,7 +887,7 @@ async def chat_stream(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    sem_release = await acquire_pipeline_slot_or_503()
+    sem_release = await acquire_pipeline_slot_or_503(user_id=current_user.user_id)
     initial_state = context["initial_state"]
 
     async def _stream_cag_raw():
@@ -1072,6 +1095,9 @@ async def chat_stream(
                             continue
                         raise
 
+            if "[OFFSCOPE]" in deduper.full_answer.upper():
+                stream_off_scope_detected = True
+
             tail = leak_guard.flush()
             if tail:
                 answer_emitted = True
@@ -1082,8 +1108,6 @@ async def chat_stream(
             cleaned_answer = _sanitize_answer(deduper.full_answer)
             if cleaned_answer != deduper.full_answer:
                 deduper.full_answer = cleaned_answer
-            if "[OFFSCOPE]" in deduper.full_answer.upper():
-                stream_off_scope_detected = True
 
             if not answer_emitted and not deduper.full_answer.strip():
                 logger.warning(
@@ -1211,8 +1235,9 @@ async def chat_stream(
             except Exception as bg_err:
                 logger.warning(f"Stream background task error: {bg_err}")
         except Exception as e:
+            from app.utils.pii import redact_pii
             sem_release()
-            logger.exception("Raw OpenRouter stream error", query=request.query[:60])
+            logger.exception("Raw OpenRouter stream error", query=(redact_pii(request.query) or "")[:60])
             if deduper.full_answer.strip():
                 deduper.full_answer += f" [Stream terputus: {type(e).__name__}]"
             yield f"event: error\ndata: {json.dumps({'error': 'CAG pipeline failed'})}\n\n"

@@ -6,14 +6,20 @@ import re
 # <retrieved_context> / <user_history> / etc. as part of their output —
 # leading to giant <h1>-rendered context dumps in the UI. We catch that
 # server-side as a defensive net even after prompt-level guards.
+_LEAK_TAG_NAMES = (
+    "temporal_context|retrieved_context|user_history|previous_context|user_preferences|"
+    "user_context|response_shape|conversation_signals|capabilities|mode|output_contract|"
+    "role|rules|how_to_talk|length|grounding|disambiguate|no_context|"
+    "when_to_ask_vs_answer|how_to_ask|during_the_loop|wrap_up|scope|available_topics|"
+    "instructions|response_guidelines|mentoring_voice|knowledge_base|kb_index|doc|"
+    "section_materials"
+)
 _LEAK_BLOCK_RE = re.compile(
-    r"<(temporal_context|retrieved_context|user_history|previous_context|user_preferences|user_context|response_shape|conversation_signals|capabilities|mode|output_contract|role|rules|how_to_talk|length|grounding|disambiguate|no_context|when_to_ask_vs_answer|how_to_ask|during_the_loop|wrap_up|scope|available_topics)>"
-    r".*?"
-    r"</\1>\s*",
+    rf"<({_LEAK_TAG_NAMES})(?:\s+[^>]*)?>.*?</\1>\s*",
     re.DOTALL | re.IGNORECASE,
 )
 _LEAK_OPEN_TAG_RE = re.compile(
-    r"</?(temporal_context|retrieved_context|user_history|previous_context|user_preferences|user_context|response_shape|conversation_signals|capabilities|mode|output_contract|role|rules|how_to_talk|length|grounding|disambiguate|no_context|when_to_ask_vs_answer|how_to_ask|during_the_loop|wrap_up|scope|available_topics)>",
+    rf"</?(?:{_LEAK_TAG_NAMES})(?:\s+[^>]*)?>",
     re.IGNORECASE,
 )
 _OFFSCOPE_RE = re.compile(r"\[OFFSCOPE\]", re.IGNORECASE)
@@ -194,6 +200,12 @@ class StreamLeakGuard:
             if any(p.search(buf) for p in self._LEAK_PATTERNS):
                 return ""
         else:
+            # Hold partial XML tag openings across streamed BPE token boundaries.
+            lt_pos = buf.rfind("<")
+            if lt_pos != -1 and ">" not in buf[lt_pos:] and len(buf) - lt_pos < 120:
+                safe_prefix = buf[:lt_pos]
+                self._buffer = buf[lt_pos:]
+                return safe_prefix
             has_leak = (
                 ("<" in buf and _LEAK_OPEN_TAG_RE.search(buf))
                 or ("[" in buf and (_INLINE_CITE_RE.search(buf) or _OFFSCOPE_PARTIAL_RE.search(buf)))

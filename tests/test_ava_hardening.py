@@ -246,7 +246,7 @@ def _patch_stream_basics(monkeypatch, graph):
     from app.api.routes import chat
     from app.graph import pipeline
 
-    async def fake_acquire():
+    async def fake_acquire(user_id=None):
         return lambda: None
 
     async def noop_async(*args, **kwargs):

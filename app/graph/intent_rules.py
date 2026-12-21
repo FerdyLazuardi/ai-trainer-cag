@@ -6,6 +6,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import re
+import unicodedata
 from typing import Literal, Optional
 
 import yaml as _yaml
@@ -224,17 +225,32 @@ _BARE_APAAJA_FLUFF = {
     # (loaded from intent_patterns.yaml — see top of file)
 
 
+_ID_ALPHA_DASH_RE = re.compile(r"\b[A-Za-z]\w*-\d+\w*\b")
+_ID_ALNUM_DASH_RE = re.compile(r"\b(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]+-\d+\w*\b")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
+
+
 def _is_injection(text: str) -> bool:
     """Adversarial prompt-injection / jailbreak / system-prompt extraction.
 
-    Matches on the ORIGINAL-case text (not lowercased) so the DAN rule can
-    require ALL-CAPS — `dan` (Indonesian "and") must never fire. All other
+    Matches on the ORIGINAL-case normalized text (not lowercased) so the DAN rule
+    can require ALL-CAPS — `dan` (Indonesian "and") must never fire. All other
     patterns are case-insensitive via their own re.IGNORECASE flag.
-
-    Length-bounded generously (attacks can be long); the patterns are precise
-    enough that length isn't the guard — co-occurrence is.
+    Checks both dropping Cf chars (catches `ig\\u200bnore`) and replacing Cf with
+    space (catches `abaikan\\u200bsemua`).
     """
-    return any(rx.search(text) for rx in _INJECTION_RES)
+    normalized = unicodedata.normalize("NFKC", text)
+    dropped = _WHITESPACE_COLLAPSE_RE.sub(
+        " ", "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    )
+    if any(rx.search(dropped) for rx in _INJECTION_RES):
+        return True
+    if any(unicodedata.category(ch) == "Cf" for ch in normalized):
+        spaced = _WHITESPACE_COLLAPSE_RE.sub(
+            " ", "".join(" " if unicodedata.category(ch) == "Cf" else ch for ch in normalized)
+        )
+        return any(rx.search(spaced) for rx in _INJECTION_RES)
+    return False
 
 
 def _is_pure_filler(low: str) -> bool:
@@ -287,9 +303,10 @@ def _is_math(text: str) -> bool:
     """
     cleaned = re.sub(r"\[[^\]]*\]", " ", text)  # strip [...]-wrapped suffixes
     # Drop ID-shaped tokens (alphanumeric with internal digits, dash-joined) —
-    # but require at least one alpha char so plain math like "7-3" survives.
-    cleaned = re.sub(r"\b[A-Za-z][\w]*-\d+\w*\b", " ", cleaned)
-    cleaned = re.sub(r"\b\w*\d+[A-Za-z]+\w*-\d+\w*\b", " ", cleaned)
+    # guard on '-' first and use linear-time patterns to prevent ReDoS.
+    if "-" in cleaned:
+        cleaned = _ID_ALPHA_DASH_RE.sub(" ", cleaned)
+        cleaned = _ID_ALNUM_DASH_RE.sub(" ", cleaned)
     if not _MATH_OP_RE.search(cleaned):
         return False
     stripped = _MATH_OP_RE.sub(" ", cleaned)

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from app.api.auth import User, get_admin_or_jwt_user, get_current_user
+from app.api.auth import User, get_current_user
 from app.api.routes.admin import verify_api_key
 from app.config.settings import get_settings
 
@@ -85,12 +85,12 @@ class SpreadsheetSyncStatusResponse(BaseModel):
     summary="Enqueue weekly Google Spreadsheet KPI and branch sync (async)",
 )
 async def spreadsheet_sync(
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> SpreadsheetSyncEnqueuedResponse:
     """
     Enqueue the paginated spreadsheet sync to the streaq worker (manual trigger).
     """
-    logger.info(f"Spreadsheet sync enqueued by user: {current_user.username}")
+    logger.info("Spreadsheet sync enqueued by admin")
     from app.worker import sync_spreadsheet_task
 
     task = sync_spreadsheet_task.enqueue()
@@ -110,7 +110,7 @@ async def spreadsheet_sync(
 )
 async def spreadsheet_sync_status(
     job_id: str,
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> SpreadsheetSyncStatusResponse:
     """Poll worker-side status/result for a spreadsheet sync job."""
     from app.worker import worker
@@ -128,7 +128,8 @@ async def spreadsheet_sync_status(
             try:
                 raw = task_result.result
             except Exception as exc:
-                result = {"status": "failed", "error": str(getattr(task_result, 'exception', exc))}
+                logger.warning(f"Sync job failed job_id={job_id}: {type(exc).__name__}: {exc}")
+                result = {"status": "failed", "error": "task_failed"}
             else:
                 if isinstance(raw, dict):
                     result = raw
@@ -153,10 +154,10 @@ class CourseSyncEnqueuedResponse(BaseModel):
     summary="Enqueue active course catalog sync from Google Spreadsheet (async)",
 )
 async def courses_sync(
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> CourseSyncEnqueuedResponse:
     """Enqueue course catalog sync from GAS Web App to the background worker."""
-    logger.info(f"Course catalog sync enqueued by user: {current_user.username}")
+    logger.info("Course catalog sync enqueued by admin")
     from app.worker import sync_courses_task
 
     task = sync_courses_task.enqueue()
@@ -176,7 +177,7 @@ async def courses_sync(
 )
 async def courses_sync_status(
     job_id: str,
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> SpreadsheetSyncStatusResponse:
     """Poll worker-side status/result for a course sync job."""
     from app.worker import worker
@@ -194,7 +195,8 @@ async def courses_sync_status(
             try:
                 raw = task_result.result
             except Exception as exc:
-                result = {"status": "failed", "error": str(getattr(task_result, 'exception', exc))}
+                logger.warning(f"Sync job failed job_id={job_id}: {type(exc).__name__}: {exc}")
+                result = {"status": "failed", "error": "task_failed"}
             else:
                 if isinstance(raw, dict):
                     result = raw
@@ -219,10 +221,10 @@ class HistorySyncEnqueuedResponse(BaseModel):
     summary="Enqueue active KPI history sync from Google Spreadsheet (async)",
 )
 async def history_sync(
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> HistorySyncEnqueuedResponse:
     """Enqueue historical KPI sync from GAS Web App to the background worker."""
-    logger.info(f"Historical KPI sync enqueued by user: {current_user.username}")
+    logger.info("Historical KPI sync enqueued by admin")
     from app.worker import sync_history_task
 
     task = sync_history_task.enqueue()
@@ -242,7 +244,7 @@ async def history_sync(
 )
 async def history_sync_status(
     job_id: str,
-    current_user: User = Depends(get_admin_or_jwt_user),
+    _admin_key: str = Depends(verify_api_key),
 ) -> SpreadsheetSyncStatusResponse:
     """Poll worker-side status/result for a historical KPI sync job."""
     from app.worker import worker
@@ -260,7 +262,8 @@ async def history_sync_status(
             try:
                 raw = task_result.result
             except Exception as exc:
-                result = {"status": "failed", "error": str(getattr(task_result, 'exception', exc))}
+                logger.warning(f"Sync job failed job_id={job_id}: {type(exc).__name__}: {exc}")
+                result = {"status": "failed", "error": "task_failed"}
             else:
                 if isinstance(raw, dict):
                     result = raw
@@ -317,8 +320,8 @@ async def get_moodle_sections(
             return sections
 
     except httpx.HTTPError as exc:
-        logger.error(f"Failed to fetch Moodle sections: {exc}")
-        raise HTTPException(status_code=500, detail=f"Failed to fetch sections: {exc}")
+        logger.error(f"Failed to fetch Moodle sections: {type(exc).__name__}")
+        raise HTTPException(status_code=500, detail="Failed to fetch Moodle sections")
     except Exception as exc:
-        logger.error(f"Unexpected error fetching sections: {exc}")
-        raise HTTPException(status_code=500, detail=f"Unexpected error: {exc}")
+        logger.error(f"Unexpected error fetching sections: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail="Unexpected error fetching sections")

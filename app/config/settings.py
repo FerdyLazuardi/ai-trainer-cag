@@ -65,18 +65,20 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[misc]
     @property
     def redis_url(self) -> str:
+        scheme = "rediss" if self.redis_ssl else "redis"
         if self.redis_password:
-            return f"redis://:{self.redis_password}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
-        return f"redis://{self.redis_host}:{self.redis_port}/{self.redis_db}"
+            return f"{scheme}://:{self.redis_password}@{self.redis_host}:{self.redis_port}/{self.redis_db}"
+        return f"{scheme}://{self.redis_host}:{self.redis_port}/{self.redis_db}"
 
     @computed_field  # type: ignore[misc]
     @property
     def streaq_redis_url(self) -> str:
         """Redis URL for the streaq worker/enqueue side — points at the
         isolated queue DB (`redis_queue_db`)."""
+        scheme = "rediss" if self.redis_ssl else "redis"
         if self.redis_password:
-            return f"redis://:{self.redis_password}@{self.redis_host}:{self.redis_port}/{self.redis_queue_db}"
-        return f"redis://{self.redis_host}:{self.redis_port}/{self.redis_queue_db}"
+            return f"{scheme}://:{self.redis_password}@{self.redis_host}:{self.redis_port}/{self.redis_queue_db}"
+        return f"{scheme}://{self.redis_host}:{self.redis_port}/{self.redis_queue_db}"
 
     # ─── LLM (OpenRouter) ───────────────────────────────────────────────────
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
@@ -94,7 +96,7 @@ class Settings(BaseSettings):
     cag_kb_source: str = Field(default="moodle", alias="CAG_KB_SOURCE")
     cag_moodle_course_id: int = Field(default=3, alias="CAG_MOODLE_COURSE_ID")
     spreadsheet_sync_url: str = Field(default="", alias="SPREADSHEET_SYNC_URL")
-    spreadsheet_sync_token: str = Field(default="amartha_secret_kpi_token_2026", alias="SPREADSHEET_SYNC_TOKEN")
+    spreadsheet_sync_token: str = Field(default="", alias="SPREADSHEET_SYNC_TOKEN")
     course_spreadsheet_url: str = Field(default="", alias="COURSE_SPREADSHEET_URL")
     course_spreadsheet_token: str = Field(default="", alias="COURSE_SPREADSHEET_TOKEN")
 
@@ -158,6 +160,14 @@ class Settings(BaseSettings):
     # ─── Security ───────────────────────────────────────────────────────────
     jwt_secret: str = Field(..., min_length=32)
     jwt_algorithm: Literal["HS256", "HS384", "HS512", "RS256", "RS384", "RS512"] = "HS256"
+    jwt_issuer: str = Field(default="", alias="JWT_ISSUER")
+    jwt_audience: str = Field(default="", alias="JWT_AUDIENCE")
+    trusted_proxy_ips: list[str] = Field(
+        default_factory=lambda: ["127.0.0.1", "::1"],
+        alias="TRUSTED_PROXY_IPS",
+    )
+    redis_ssl: bool = Field(default=False, alias="REDIS_SSL")
+    postgres_ssl: bool = Field(default=False, alias="POSTGRES_SSL")
     rate_limit_per_minute: int = 10
     admin_api_key: str = Field(..., alias="ADMIN_API_KEY", min_length=16)
     dev_bypass_enabled: bool = Field(default=False, alias="DEV_BYPASS_ENABLED")

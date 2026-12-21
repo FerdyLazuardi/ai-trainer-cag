@@ -9,7 +9,7 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Security
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from fastapi.responses import StreamingResponse
 from fastapi.security.api_key import APIKeyHeader
 from sqlalchemy import text
@@ -25,15 +25,29 @@ router = APIRouter()
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
-def verify_api_key(api_key: str = Security(api_key_header)):
+async def verify_api_key(
+    request: Request,
+    api_key: str | None = Security(api_key_header),
+):
+    from app.api.auth import _check_brute_force_throttle, _record_auth_failure
+
     settings = get_settings()
+    await _check_brute_force_throttle(request)
     # Constant-time compare to avoid a timing side-channel that could let an
     # attacker recover the admin key byte-by-byte. `secrets.compare_digest`
     # requires str (not None), so reject the missing-header case first —
     # APIKeyHeader(auto_error=False) yields None when the header is absent.
     if not api_key or not secrets.compare_digest(api_key, settings.admin_api_key):
+        await _record_auth_failure(request)
         raise HTTPException(status_code=401, detail="Invalid API Key")
     return api_key
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers on exported string cells."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{value}"
+    return value
 
 
 # Opaque cursor for Recent Logs pagination: base64('<created_at_iso>|<id>').
@@ -276,7 +290,7 @@ async def _set_cached_logs_response(cache_key: str, payload: Dict[str, Any]) -> 
 
 _CHAT_WHERE = "(endpoint != 'cache_lookup' OR endpoint IS NULL)"
 _REAL_USER_EXPR = (
-    "CASE WHEN conversation_id ~ '^[0-9]+(_|$)' "
+    "CASE WHEN conversation_id ~ '^[0-9]{1,18}(_|$)' "
     "THEN CAST(split_part(conversation_id, '_', 1) AS BIGINT) > 20 "
     "ELSE FALSE END"
 )
@@ -1517,22 +1531,25 @@ async def export_dashboard_csv(
                 lat_sec = f"{(float(r[3] or 0.0) / 1000.0):.2f}"
                 cost_idr = round(float(r[8] or 0.0) * usd_to_idr)
                 writer.writerow([
-                    str(r[0] or ""),
-                    uid,
-                    geo["username"],
-                    geo["full_name"],
-                    geo["position"],
-                    geo["point"],
-                    geo["area"],
-                    geo["regional"],
-                    geo["pulau"],
-                    str(r[2] or "UNKNOWN"),
-                    str(r[4] or ""),
-                    str(r[5] or ""),
-                    lat_sec,
-                    int(r[7] or 0),
-                    cost_idr,
-                    sid,
+                    _sanitize_csv_cell(v)
+                    for v in (
+                        str(r[0] or ""),
+                        uid,
+                        geo["username"],
+                        geo["full_name"],
+                        geo["position"],
+                        geo["point"],
+                        geo["area"],
+                        geo["regional"],
+                        geo["pulau"],
+                        str(r[2] or "UNKNOWN"),
+                        str(r[4] or ""),
+                        str(r[5] or ""),
+                        lat_sec,
+                        int(r[7] or 0),
+                        cost_idr,
+                        sid,
+                    )
                 ])
             yield chunk_buf.getvalue().encode("utf-8")
 
@@ -2268,20 +2285,23 @@ async def export_kpi_impact_csv(
     ])
     for u in data["users"]:
         writer.writerow([
-            data["selected_month"],
-            u["username"],
-            u["full_name"],
-            u["role"],
-            u["point"],
-            u["area"],
-            u["regional"],
-            u["pulau"],
-            u["total_turns"],
-            u["active_days"],
-            u["top_topic"],
-            u["top_topic_count"],
-            "" if u["kpi_score"] is None else f"{u['kpi_score']:.2f}",
-            u.get("kpi_status", ""),
+            _sanitize_csv_cell(v)
+            for v in (
+                data["selected_month"],
+                u["username"],
+                u["full_name"],
+                u["role"],
+                u["point"],
+                u["area"],
+                u["regional"],
+                u["pulau"],
+                u["total_turns"],
+                u["active_days"],
+                u["top_topic"],
+                u["top_topic_count"],
+                "" if u["kpi_score"] is None else f"{u['kpi_score']:.2f}",
+                u.get("kpi_status", ""),
+            )
         ])
     csv_bytes = buf.getvalue().encode("utf-8")
     return StreamingResponse(
