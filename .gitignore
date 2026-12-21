@@ -38,7 +38,6 @@ plugin_moodle/
 logs/
 *.log
 *.txt
-!requirements.txt
 docker_logs*
 test_llm.py
 docs/superpowers/
@@ -67,4 +66,12 @@ eval/results/*.json
 
 # Graphify generated knowledge graph output & cache
 graphify-out/
+
+# Dev caches, AI editor configs, and root-only eval artifacts (note leading `/` so app/eval/ stays tracked)
+/eval/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.opencode/
+.serena/
 

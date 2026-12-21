@@ -9,3 +9,13 @@ node_modules
 logs/
 plugin/
 .agent
+/eval/
+/scripts/
+/tests/
+/data/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.opencode/
+.serena/
+.DS_Store
