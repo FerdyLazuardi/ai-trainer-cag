@@ -12,6 +12,7 @@ plugin/
 /eval/
 /scripts/
 /tests/
+app/tests/
 /data/
 .mypy_cache/
 .pytest_cache/

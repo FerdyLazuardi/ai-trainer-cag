@@ -25,10 +25,9 @@ docs/
 .scripts/
 .tests/
 scripts/
-tests/
-!tests/
-tests/*
-!tests/test_*.py
+/tests/
+app/tests/
+/data/
 
 # Moodle plugin — managed/deployed separately, not part of the app repo
 plugin/
