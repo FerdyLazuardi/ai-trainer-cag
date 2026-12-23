@@ -219,9 +219,9 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.14.2" },
     { name = "pyjwt", specifier = ">=2.15.1" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "redis", specifier = ">=7.3.0,<8.0.0" },
+    { name = "redis", specifier = ">=7.3.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.48" },
-    { name = "streaq", specifier = ">=7.0.0,<8.0.0" },
+    { name = "streaq", specifier = ">=7.0.0" },
     { name = "tiktoken", specifier = ">=0.12.0" },
     { name = "tzdata", specifier = ">=2024.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.41.0" },
@@ -1698,11 +1698,11 @@ wheels = [
 
 [[package]]
 name = "redis"
-version = "7.4.1"
+version = "8.2.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/51/93/05e7d4a65285066a74f48697f9b9cde5cfce71398033d69ed83c3d98f5c9/redis-7.4.1.tar.gz", hash = "sha256:1a1df5067062cf7cbe677994e391f8ee0840f499d370f1a71266e0dd3aa9308e", size = 4945742, upload-time = "2026-06-05T09:10:06.703Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/82/98/b959e0b1c336b3057d1e7b647dc4a11915be1b52314ee00ca85bde731f33/redis-8.2.1.tar.gz", hash = "sha256:5006c60d5f9d2e907cd8e6c6c86353cac4e98373a3325f12bbfca8d160c5f9c7", size = 5927942, upload-time = "2026-12-14T14:36:38.114Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4a/2e/2677f3f93dae0497e7e33b6637302e7f3744efc553f34231183e32584885/redis-7.4.1-py3-none-any.whl", hash = "sha256:1fa4647af1c5e93a2c685aa248ee44cce092691146d41390518dabe9a99839b0", size = 410171, upload-time = "2026-06-05T09:10:05.128Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/ac/32e3a507056214c5432fd1912784d1ba69330b0eef434873531c5b467994/redis-8.2.1-py3-none-any.whl", hash = "sha256:950fa56fe0e16d12f82ab793875f7516dcb3d0d42151accbdfed5a8775c971b1", size = 752147, upload-time = "2026-12-14T14:36:36.881Z" },
 ]
 
 [[package]]
@@ -1993,7 +1993,7 @@ wheels = [
 
 [[package]]
 name = "streaq"
-version = "7.2.0"
+version = "8.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2002,9 +2002,9 @@ dependencies = [
     { name = "typer" },
     { name = "watchfiles" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6d/4d/d8081b30f38fad8b69c6c86328a4e5f04aa0e556cb2629521ffb82eea26f/streaq-7.2.0.tar.gz", hash = "sha256:d34a1419b7d19a0c99c64e8925eff818a394a8abc25d3604aa7a389b08b6dff4", size = 36545, upload-time = "2026-09-03T17:49:51.972Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b8/5c/8b5222a9868724b79167b610b67a41b5f527df1e2c6e8a04eae405f4fa5b/streaq-8.0.0.tar.gz", hash = "sha256:2c69b0e56263adf2b39f8e44d9ae92f2ddff352b6a1742b919232763c7351b7e", size = 40487, upload-time = "2026-11-05T19:46:00.463Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/db/c2e865fd75e6f49be5766ab02d604ebc0767c0938b961423cb248108202c/streaq-7.2.0-py3-none-any.whl", hash = "sha256:9d246bc0a75960c089feb341ae49c3ce629ce9efa6748b3749a2ae5ca682f997", size = 43732, upload-time = "2026-09-03T17:49:50.866Z" },
+    { url = "https://files.pythonhosted.org/packages/df/3e/49cae560a96c95a5d2afc53912327a1a4fe458058654ec34f98937f7f9ee/streaq-8.0.0-py3-none-any.whl", hash = "sha256:44780a41278c38025b6a7fd1a69c5180cc409c999436e339e569872cf8839014", size = 47999, upload-time = "2026-11-05T19:45:59.151Z" },
 ]
 
 [[package]]

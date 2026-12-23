@@ -3,7 +3,7 @@ services:
     build: .
     container_name: cag-lms-api
     ports:
-      - "8011:8000"
+      - "127.0.0.1:8011:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -24,9 +24,11 @@ services:
       RETRIEVAL_MODE: cag
       CAG_KB_SOURCE: moodle
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
     volumes:
-      - .:/app
-      - /app/.venv
       - ./logs:/app/logs
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/readyz',timeout=3).status==200 else 1)"]
@@ -55,9 +57,11 @@ services:
       RETRIEVAL_MODE: cag
       CAG_KB_SOURCE: moodle
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
     volumes:
-      - .:/app
-      - /app/.venv
       - ./logs:/app/logs
     command: ["streaq", "run", "app.worker:worker"]
 
@@ -115,22 +119,5 @@ services:
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
 
-  pgadmin:
-    image: dpage/pgadmin4
-    container_name: cag-lms-pgadmin
-    profiles: ["debug"]
-    ports:
-      - "127.0.0.1:${PGADMIN_PORT:-5050}:80"
-    environment:
-      PGADMIN_DEFAULT_EMAIL: "${PGADMIN_DEFAULT_EMAIL:?set PGADMIN_DEFAULT_EMAIL in .env}"
-      PGADMIN_DEFAULT_PASSWORD: "${PGADMIN_DEFAULT_PASSWORD:?set PGADMIN_DEFAULT_PASSWORD in .env}"
-    volumes:
-      - cag_lms_pgadmin_data:/var/lib/pgadmin
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: unless-stopped
-
 volumes:
   cag_lms_postgres_data:
-  cag_lms_pgadmin_data:

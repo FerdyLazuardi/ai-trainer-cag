@@ -992,8 +992,8 @@ async def get_dashboard_sessions(
         searched AS (
             SELECT *,
                 CASE
-                    WHEN session_id ~ '^[0-9]+(_|$)' THEN 'id:' || split_part(session_id, '_', 1)
                     WHEN COALESCE(username, '') != '' THEN 'u:' || LOWER(username)
+                    WHEN session_id ~ '^[0-9]{1,18}(_|$)' THEN 'id:' || split_part(session_id, '_', 1)
                     ELSE 's:' || session_id
                 END AS user_key
             FROM grouped
@@ -1875,10 +1875,10 @@ def _aggregate_kpi_impact_rows(
         geo = _resolve_row_user_geo(sid, r[3], r[4], r[5], r[6], r[7], r[8], r[9], branch_lookup)
 
         raw_id = sid.split("_", 1)[0] if "_" in sid else sid
-        if raw_id.isdigit():
-            user_key = f"id:{raw_id}"
-        elif geo["username"]:
+        if geo["username"]:
             user_key = f"u:{geo['username'].lower()}"
+        elif raw_id.isdigit() and len(raw_id) <= 18:
+            user_key = f"id:{raw_id}"
         else:
             user_key = f"s:{sid}"
 

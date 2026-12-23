@@ -311,7 +311,8 @@ async def _pre_processor(state: CAGState, config: RunnableConfig):
     # fragile regex here). Retrieval runs either way: a guiding question must be
     # grounded in the KB, not invented.
     intent = "COACHING" if state.get("coaching_mode") else "KNOWLEDGE"
-    logger.info(f"Pre-processor: intent={intent} retrieval='{retrieval_query[:60]}...'")
+    from app.utils.pii import redact_pii
+    logger.info(f"Pre-processor: intent={intent} retrieval='{(redact_pii(retrieval_query) or '')[:60]}...'")
 
     # Ensure rewritten_queries list and retrieval_query are structured correctly in state.
     # Supports both newline-separated (rewrite LLM output per REWRITE_PROMPT rule #9)
